@@ -19,19 +19,18 @@ from websockets.server import serve, WebSocketServerProtocol
 from websockets.exceptions import ConnectionClosedOK
 
 # 导入自定义模块 - 使用本地副本
-from federal_server.federal_common.protocol import (
+from federal_common.protocol import (
     RegisterMessage, 
     StatusUpdateMessage, 
     DataSubmissionMessage, 
     ClientPrototypesMessage, 
     ModelUpdateMessage
 )
-from federal_server.config import Config
-from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
-from federal_server.model_aggregator import ModelAggregator, AggregationResult
-from federal_server.federal_common.util.logger import get_logger
-from federal_server.federal_common.model.base_models import PredictionLSTM, DecisionLSTM
-
+from config.config import Config
+from client_manager.client_manager import ClientManager, ClientInfo, TrainingRound
+from model_aggregator.model_aggregator import ModelAggregator, AggregationResult
+from federal_common.util.logger import get_logger
+from federal_common.model.base_models import PredictionLSTM, DecisionLSTM
 
 
 class FederatedClusteringServer:
