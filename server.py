@@ -72,6 +72,10 @@ class FederatedClusteringServer:
         # 初始化
         self._initialize_system()
         
+        # 标志位，用于控制是否开始训练
+        self.training_started = False
+        self.training_task = None
+        
         
     def _load_embedding_model(self):
         """加载嵌入模型"""
@@ -343,12 +347,40 @@ class FederatedClusteringServer:
                 msg = StatusUpdateMessage(**message_data)
                 self.client_manager.update_client_status(msg.client_id, msg.status)
                 self.logger.shallow(f"客户端 {msg.client_id} 状态更新为: {msg.status}")
+            elif msg_type == "start_training_request":
+                await self.start_training_request(message_data)
             else:
                 self.logger.warning(f"未知消息类型: {msg_type}")
         except json.JSONDecodeError:
             self.logger.error("解析客户端消息失败")
         except Exception as e:
             self.logger.error(f"处理客户端消息时出错: {e}")
+
+    async def start_training_request(self, message_data: Dict):
+        """处理开始训练请求"""
+        if self.training_started:
+            self.logger.warning("训练已经开始了")
+            return
+
+        self.logger.medium("收到开始训练请求")
+        self.training_started = True
+        
+        # 启动训练任务
+        self.training_task = asyncio.create_task(self.start_federated_training())
+        
+        # 发送确认消息
+        response = {
+            "type": "start_training_confirmed",
+            "status": "success"
+        }
+        
+        # 尝试发送给所有已连接的客户端
+        for client_id, client_info in self.client_manager.clients.items():
+            if client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(response))
+                except Exception as e:
+                    self.logger.error(f"发送开始训练确认消息给客户端 {client_id} 失败: {e}")
 
     async def handle_client_connection(self, websocket: WebSocketServerProtocol):
         """处理客户端连接"""
@@ -372,16 +404,12 @@ class FederatedClusteringServer:
         # 启动心跳监控
         self.client_manager.start_heartbeat_monitoring()
         
-        # 启动训练任务
-        training_task = asyncio.create_task(self.start_federated_training())
-        
         # 启动WebSocket服务器
         async with serve(self.handle_client_connection, self.host, self.port) as server:
             self.logger.medium(f"WebSocket服务器已启动，监听 {self.host}:{self.port}")
             
-            # 等待服务器和训练任务
+            # 等待服务器
             await server.wait_closed()
-            await training_task
 
     def stop(self):
         """停止服务器"""
