@@ -26,12 +26,12 @@ from federal_server.federal_common.protocol import (
     ClientPrototypesMessage, 
     ModelUpdateMessage
 )
-from federal_server.config import Config
-from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
-from federal_server.model_aggregator import ModelAggregator, AggregationResult
+from federal_server.config.config import Config
+from federal_server.client_manager.client_manager import ClientManager, ClientInfo, TrainingRound
+from federal_server.model_aggregator.model_aggregator import ModelAggregator, AggregationResult
 from federal_server.federal_common.util.logger import get_logger
 from federal_server.federal_common.model.base_models import PredictionLSTM, DecisionLSTM
-from federal_server.federal_common.util.schedule import AsyncScheduler
+
 
 
 class FederatedClusteringServer:

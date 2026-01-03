@@ -42,10 +42,6 @@ config.local
 logs/
 
 # Data files (model weights, aggregated models)
-*.json
-*.csv
-*.data
-*.bin
 data/
 aggregated_models/
 model_weights/
