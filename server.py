@@ -6,7 +6,6 @@ import asyncio
 import json
 import hashlib
 import logging
-from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime
 from collections import defaultdict
@@ -19,50 +18,45 @@ import torch.nn as nn
 from websockets.server import serve, WebSocketServerProtocol
 from websockets.exceptions import ConnectionClosedOK
 
-# 导入自定义模块（需要你实现）
+# 导入自定义模块
 try:
-    from models.embedding_model import EmbeddingModel
-    from models.lstm_models import PredictionLSTM, DecisionLSTM
-    from utils.clustering import adaptive_clustering
-    from utils.data_processor import generate_data_fingerprint
-except ImportError:
+    from federal_common.protocol import (
+        RegisterMessage, 
+        StatusUpdateMessage, 
+        DataSubmissionMessage, 
+        ClientPrototypesMessage, 
+        ModelUpdateMessage
+    )
+    from federal_server.config import Config
+    from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
+    from federal_server.model_aggregator import ModelAggregator, AggregationResult
+    from federal_common.util.logger import get_logger
+except ImportError as e:
+    print(f"导入模块失败: {e}")
     # 临时定义，确保代码可运行
     class EmbeddingModel:
         def get_dimension(self): return 384
     class PredictionLSTM(nn.Module):
         def __init__(self, input_dim, output_dim): super().__init__()
     class DecisionLSTM(nn.Module):
-        def __init__(self, input_dim, output_dim): super().__init__()
+        def __init__(self, input_dim, output_dim): super().__init>()
 
-# ==================== 配置与数据结构 ====================
-@dataclass
-class ClientInfo:
-    """客户端信息"""
-    client_id: str
-    ws: Optional[WebSocketServerProtocol] = None
-    data_fingerprint: str = ""
-    state_centers: Optional[np.ndarray] = None      # 状态聚类中心 [K_s, dim]
-    action_centers: Optional[np.ndarray] = None     # 动作聚类中心 [K_a, dim]
-    data_counts: List[int] = None                   # 各状态类别数据量
-    last_heartbeat: datetime = datetime.now()
-    status: str = "connected"  # connected, training, completed, offline
-
-@dataclass
-class TrainingRound:
-    """训练轮次信息"""
-    round_id: int
-    selected_clients: List[str]
-    model_version: str
-    start_time: datetime
-    updates_received: Dict[str, Dict] = None        # client_id -> {state_updates, decision_update}
 
 class FederatedClusteringServer:
-    def __init__(self, host="0.0.0.0", port=8765):
+    def __init__(self, host: str = Config.SERVER_HOST, port: int = Config.SERVER_PORT):
         self.host = host
         self.port = port
         
-        # 客户端管理
-        self.clients: Dict[str, ClientInfo] = {}
+        # 初始化日志
+        self.logger = get_logger("FedClusterServer")
+        
+        # 客户端管理器
+        self.client_manager = ClientManager(
+            heartbeat_interval=Config.WS_HEARTBEAT_INTERVAL,
+            client_timeout=Config.WS_TIMEOUT,
+            logger=self.logger
+        )
+        
         self.browser_keywords = ["chrome", "firefox", "edge", "safari", "opera"]
         
         # 聚类参数
@@ -74,569 +68,273 @@ class FederatedClusteringServer:
         # 模型管理
         self.embedding_model = self._load_embedding_model()
         self.embedding_dim = self.embedding_model.get_dimension()
-        self.prediction_models: Optional[List[PredictionLSTM]] = None    # N个预测模型
-        self.decision_model: Optional[DecisionLSTM] = None               # 1个决策模型
+        self.prediction_models: Optional[List] = None    # N个预测模型
+        self.decision_model: Optional = None             # 1个决策模型
         self.model_version = "v0"
         
         # 训练管理
-        self.training_rounds: List[TrainingRound] = []
-        self.current_round: Optional[TrainingRound] = None
-        self.is_training = False
         self.max_rounds = 10
         
-        # 心跳检测
-        self.heartbeat_interval = 30  # 秒
-        self.client_timeout = 60      # 秒
+        # 模型聚合器
+        self.model_aggregator = ModelAggregator(self.logger)
         
-        # 初始化日志
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-        )
-        self.logger = logging.getLogger("FedClusterServer")
+        # 初始化
+        self._initialize_system()
 
-    def _load_embedding_model(self) -> EmbeddingModel:
+    def _load_embedding_model(self):
         """加载嵌入模型"""
+        # 这里应该加载实际的嵌入模型
+        # 临时使用随机生成的模型
+        class EmbeddingModel:
+            def get_dimension(self): return Config.EMBEDDING_DIM
+        
         model = EmbeddingModel()
-        self.logger.info(f"嵌入模型加载完成，维度: {model.get_dimension()}")
+        self.logger.medium(f"嵌入模型加载完成，维度: {model.get_dimension()}")
         return model
 
-    def _initialize_global_models(self):
-        """初始化全局模型"""
-        # LSTM预测模型：N个，每个输出M个动作的概率
-        self.prediction_models = [
-            PredictionLSTM(
-                input_dim=self.embedding_dim * 2,  # 状态+动作的嵌入拼接
-                output_dim=self.M
+    def _initialize_system(self):
+        """初始化系统"""
+        # 初始化全局原型
+        self.global_state_prototypes = np.random.randn(self.N, self.embedding_dim).astype(np.float32)
+        self.global_action_prototypes = np.random.randn(self.M, self.embedding_dim).astype(np.float32)
+        
+        self.logger.medium("系统初始化完成")
+
+    async def register_client(self, websocket: WebSocketServerProtocol, message_data: Dict):
+        """注册新客户端"""
+        try:
+            msg = RegisterMessage(**message_data)
+            
+            # 添加客户端到管理器
+            client_info = self.client_manager.add_client(
+                msg.client_id, 
+                websocket, 
+                msg.data_fingerprint or ""
             )
-            for _ in range(self.N)
-        ]
-        
-        # 决策模型：1个，输出N个状态的概率
-        self.decision_model = DecisionLSTM(
-            input_dim=self.embedding_dim,
-            output_dim=self.N
-        )
-        
-        self.logger.info(f"初始化了 {self.N} 个预测模型和 1 个决策模型")
-        self.logger.info(f"预测模型输出维度: {self.M}，决策模型输出维度: {self.N}")
+            
+            self.logger.medium(f"客户端 {msg.client_id} 注册成功")
+            
+            # 发送确认消息
+            response = {
+                "type": "registration_confirmed",
+                "client_id": msg.client_id,
+                "status": "success"
+            }
+            await websocket.send(json.dumps(response))
+        except Exception as e:
+            self.logger.error(f"注册客户端失败: {e}")
+            response = {
+                "type": "registration_confirmed",
+                "client_id": msg.get("client_id", "unknown"),
+                "status": "failed",
+                "error": str(e)
+            }
+            await websocket.send(json.dumps(response))
 
-    def _get_model_hash(self, model: nn.Module) -> str:
-        """计算模型权重哈希"""
-        state_dict = model.state_dict()
-        # 转换为可哈希的字节串
-        bytes_data = b"".join(
-            tensor.cpu().numpy().tobytes() 
-            for tensor in state_dict.values()
-        )
-        return hashlib.sha256(bytes_data).hexdigest()[:16]
+    async def handle_client_prototypes(self, message_data: Dict):
+        """处理客户端原型数据"""
+        try:
+            msg = ClientPrototypesMessage(**message_data)
+            
+            # 获取客户端信息
+            client_info = self.client_manager.get_client(msg.client_id)
+            if not client_info:
+                self.logger.error(f"未找到客户端: {msg.client_id}")
+                return
+            
+            # 更新客户端原型数据
+            if msg.prototypes:
+                client_info.state_centers = np.array(msg.prototypes)
+            
+            self.logger.medium(f"接收到客户端 {msg.client_id} 的原型数据")
+        except Exception as e:
+            self.logger.error(f"处理客户端原型数据失败: {e}")
 
-    def _perform_state_clustering(self, all_state_centers: np.ndarray):
-        """执行状态聚类（生成N个全局状态原型）"""
-        self.logger.info(f"开始状态聚类，输入中心数: {len(all_state_centers)}")
-        
-        # 使用KMeans聚类到N个簇
-        kmeans = KMeans(n_clusters=self.N, random_state=42, n_init=10)
-        kmeans.fit(all_state_centers)
-        
-        self.global_state_prototypes = kmeans.cluster_centers_
-        self.logger.info(f"状态聚类完成，生成 {len(self.global_state_prototypes)} 个全局状态原型")
-
-    def _perform_action_clustering(self, all_action_centers: List[np.ndarray]):
-        """执行动作聚类（生成M个全局动作原型）"""
-        self.logger.info(f"开始动作聚类，输入中心数: {len(all_action_centers)}")
-        
-        # 将所有动作中心合并
-        combined_centers = np.vstack(all_action_centers)
-        
-        # 使用DBSCAN处理混合特征（浏览器精细数据+非浏览器简化数据）
-        scaler = StandardScaler()
-        scaled_centers = scaler.fit_transform(combined_centers)
-        
-        dbscan = DBSCAN(eps=0.5, min_samples=2, metric='euclidean')
-        labels = dbscan.fit_predict(scaled_centers)
-        
-        # 提取核心簇（排除噪声点-1）
-        unique_labels = set(labels) - {-1}
-        self.global_action_prototypes = []
-        
-        for label in unique_labels:
-            cluster_points = combined_centers[labels == label]
-            # 取簇内点的均值作为原型
-            prototype = cluster_points.mean(axis=0)
-            self.global_action_prototypes.append(prototype)
-        
-        # 如果原型数不足，补充一些中心点
-        if len(self.global_action_prototypes) < self.M:
-            # 使用KMeans补充到M个
-            kmeans = KMeans(n_clusters=self.M, random_state=42)
-            kmeans.fit(combined_centers)
-            self.global_action_prototypes = kmeans.cluster_centers_
-        
-        self.global_action_prototypes = np.array(self.global_action_prototypes[:self.M])
-        self.M = len(self.global_action_prototypes)  # 更新实际M值
-        self.logger.info(f"动作聚类完成，生成 {self.M} 个全局动作原型")
-
-    def _perform_federated_clustering(self):
-        """执行联邦双聚类"""
-        # 收集所有客户端的聚类中心
-        all_state_centers = []
-        all_action_centers = []
-        
-        for client in self.clients.values():
-            if client.state_centers is not None:
-                all_state_centers.append(client.state_centers)
-            if client.action_centers is not None:
-                all_action_centers.append(client.action_centers)
-        
-        if not all_state_centers or not all_action_centers:
-            self.logger.error("没有足够的聚类中心进行联邦聚类")
-            return False
-        
-        # 合并所有中心
-        all_state_centers = np.vstack(all_state_centers)
-        # all_action_centers已经是列表的列表
-        
-        # 执行双聚类
-        self._perform_state_clustering(all_state_centers)
-        self._perform_action_clustering(all_action_centers)
-        
-        return True
-
-    def _aggregate_model_updates(self, round_updates: Dict[str, Dict]) -> Tuple[List[Dict], Dict]:
-        """聚合模型更新（加权联邦平均）"""
-        # 初始化聚合容器
-        state_updates_agg = [defaultdict(list) for _ in range(self.N)]
-        decision_updates_agg = defaultdict(list)
-        total_state_weights = [0] * self.N
-        total_decision_weight = 0
-        
-        # 收集所有更新
-        for client_id, updates in round_updates.items():
-            client = self.clients.get(client_id)
-            if not client or client.data_counts is None:
-                continue
+    async def handle_model_update(self, message_data: Dict):
+        """处理模型更新"""
+        try:
+            msg = ModelUpdateMessage(**message_data)
+            
+            self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
+            
+            # 这里可以存储模型更新以供聚合
+            if self.client_manager.current_round and msg.client_id in self.client_manager.current_round.selected_clients:
+                if self.client_manager.current_round.updates_received is None:
+                    self.client_manager.current_round.updates_received = {}
                 
-            # 对于每个状态模型，用数据量加权
-            for i in range(self.N):
-                if i < len(client.data_counts) and client.data_counts[i] > 0:
-                    if f"state_{i}" in updates:
-                        weight = client.data_counts[i]
-                        # 收集该模型的各层更新
-                        for param_name, param_update in updates[f"state_{i}"].items():
-                            state_updates_agg[i][param_name].append(param_update * weight)
-                        total_state_weights[i] += weight
-            
-            # 决策模型用总数据量加权
-            if "decision" in updates:
-                total_data = sum(client.data_counts)
-                if total_data > 0:
-                    for param_name, param_update in updates["decision"].items():
-                        decision_updates_agg[param_name].append(param_update * total_data)
-                    total_decision_weight += total_data
-        
-        # 计算加权平均
-        aggregated_state_updates = []
-        for i in range(self.N):
-            if total_state_weights[i] > 0:
-                client_updates = {}
-                for param_name, updates_list in state_updates_agg[i].items():
-                    # 加权平均
-                    weighted_sum = sum(updates_list)
-                    client_updates[param_name] = weighted_sum / total_state_weights[i]
-                aggregated_state_updates.append(client_updates)
-            else:
-                aggregated_state_updates.append({})
-        
-        aggregated_decision_update = {}
-        if total_decision_weight > 0:
-            for param_name, updates_list in decision_updates_agg.items():
-                weighted_sum = sum(updates_list)
-                aggregated_decision_update[param_name] = weighted_sum / total_decision_weight
-        
-        return aggregated_state_updates, aggregated_decision_update
+                self.client_manager.current_round.updates_received[msg.client_id] = {
+                    "model_weights": msg.model_weights,
+                    "accuracy": msg.accuracy,
+                    "loss": msg.loss,
+                    "prototype_id": msg.prototype_id
+                }
+        except Exception as e:
+            self.logger.error(f"处理模型更新失败: {e}")
 
-    def _update_global_models(self, state_updates: List[Dict], decision_update: Dict):
-        """应用聚合后的更新到全局模型"""
-        # 更新预测模型
-        for i in range(self.N):
-            if state_updates[i]:
-                model = self.prediction_models[i]
-                state_dict = model.state_dict()
-                for param_name, update in state_updates[i].items():
-                    if param_name in state_dict:
-                        state_dict[param_name] += torch.from_numpy(update.astype(np.float32))
-                model.load_state_dict(state_dict)
+    async def start_federated_training(self):
+        """开始联邦训练"""
+        self.logger.medium("开始联邦训练过程")
         
-        # 更新决策模型
-        if decision_update:
-            state_dict = self.decision_model.state_dict()
-            for param_name, update in decision_update.items():
-                if param_name in state_dict:
-                    state_dict[param_name] += torch.from_numpy(update.astype(np.float32))
-            self.decision_model.load_state_dict(state_dict)
-        
-        # 更新模型版本
-        version_num = int(self.model_version[1:]) + 1
-        self.model_version = f"v{version_num}"
-        self.logger.info(f"全局模型已更新到版本: {self.model_version}")
-
-    async def handle_client_registration(self, websocket: WebSocketServerProtocol, message: Dict):
-        """处理客户端报到"""
-        client_id = message.get("client_id")
-        data_fingerprint = message.get("data_fingerprint")
-        
-        if not client_id:
-            await websocket.send(json.dumps({"type": "error", "message": "缺少client_id"}))
-            return
-        
-        # 检查是否为新客户端
-        if client_id in self.clients:
-            client = self.clients[client_id]
-            client.ws = websocket
-            client.last_heartbeat = datetime.now()
-            client.status = "connected"
+        for round_num in range(self.max_rounds):
+            self.logger.medium(f"开始第 {round_num + 1} 轮联邦训练")
             
-            # 如果数据指纹变化，需要重新聚类
-            if client.data_fingerprint != data_fingerprint:
-                client.data_fingerprint = data_fingerprint
-                client.state_centers = None
-                client.action_centers = None
-                self.logger.info(f"客户端 {client_id} 数据已更新，需要重新聚类")
-        else:
-            # 新客户端
-            client = ClientInfo(
-                client_id=client_id,
-                ws=websocket,
-                data_fingerprint=data_fingerprint,
-                last_heartbeat=datetime.now()
+            # 选择参与训练的客户端
+            qualified_clients = self.client_manager.get_qualified_clients()
+            if not qualified_clients:
+                self.logger.warning("没有符合条件的客户端参与训练")
+                break
+            
+            selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
+            
+            # 创建训练轮次
+            training_round = TrainingRound(
+                round_id=round_num,
+                selected_clients=selected_client_ids,
+                model_version=self.model_version,
+                start_time=datetime.now()
             )
-            self.clients[client_id] = client
-            self.logger.info(f"新客户端报到: {client_id}")
-        
-        # 发送嵌入模型信息
-        response = {
-            "type": "registration_response",
-            "embedding_model_hash": "emb_v1_sha256",  # 实际应从模型计算
-            "embedding_dim": self.embedding_dim,
-            "browser_keywords": self.browser_keywords,
-            "status": "registered"
-        }
-        await websocket.send(json.dumps(response))
-
-    async def handle_cluster_upload(self, websocket: WebSocketServerProtocol, message: Dict):
-        """处理客户端上传的聚类中心"""
-        client_id = message.get("client_id")
-        state_centers = np.array(message.get("state_centers", []))
-        action_centers = np.array(message.get("action_centers", []))
-        
-        if client_id not in self.clients:
-            await websocket.send(json.dumps({"type": "error", "message": "客户端未注册"}))
-            return
-        
-        client = self.clients[client_id]
-        client.state_centers = state_centers
-        client.action_centers = action_centers
-        
-        self.logger.info(f"收到客户端 {client_id} 的聚类中心: "
-                        f"状态中心 {len(state_centers)} 个, "
-                        f"动作中心 {len(action_centers)} 个")
-        
-        # 确认接收
-        await websocket.send(json.dumps({
-            "type": "cluster_upload_response",
-            "status": "received",
-            "message": "聚类中心已接收"
-        }))
-
-    async def handle_heartbeat(self, websocket: WebSocketServerProtocol, message: Dict):
-        """处理客户端心跳"""
-        client_id = message.get("client_id")
-        if client_id in self.clients:
-            self.clients[client_id].last_heartbeat = datetime.now()
+            self.client_manager.current_round = training_round
             
-            # 可选：返回服务器状态
-            await websocket.send(json.dumps({
-                "type": "heartbeat_response",
-                "timestamp": datetime.now().isoformat(),
-                "training_status": self.is_training,
-                "connected_clients": len(self.clients)
-            }))
+            # 发送全局原型给选中的客户端
+            for client_id in selected_client_ids:
+                client_info = self.client_manager.get_client(client_id)
+                if client_info and client_info.ws:
+                    try:
+                        message = {
+                            "type": "request_model_update",
+                            "global_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
+                            "round_id": round_num
+                        }
+                        await client_info.ws.send(json.dumps(message))
+                    except Exception as e:
+                        self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
+            
+            # 等待收集足够的更新
+            await self._wait_for_model_updates()
+            
+            # 聚合模型更新
+            await self._aggregate_model_updates()
+            
+            self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
+        
+        self.logger.medium("联邦训练过程完成")
 
-    async def handle_training_start(self, websocket: WebSocketServerProtocol, message: Dict):
-        """处理训练开始指令"""
-        if self.is_training:
-            await websocket.send(json.dumps({
-                "type": "error",
-                "message": "训练正在进行中"
-            }))
+    async def _wait_for_model_updates(self):
+        """等待模型更新"""
+        # 等待一定时间收集更新
+        await asyncio.sleep(30)  # 等待30秒
+
+    async def _aggregate_model_updates(self):
+        """聚合模型更新"""
+        if not self.client_manager.current_round or not self.client_manager.current_round.updates_received:
+            self.logger.warning("没有收到模型更新进行聚合")
             return
         
-        self.logger.info("收到训练开始指令")
+        # 提取所有客户端的权重和指标
+        all_weights = []
+        all_sample_counts = []
+        all_metrics = []
         
-        # 1. 执行联邦双聚类
-        success = self._perform_federated_clustering()
-        if not success:
-            await websocket.send(json.dumps({
-                "type": "error",
-                "message": "联邦聚类失败，检查客户端数据"
-            }))
-            return
+        for client_id, update_data in self.client_manager.current_round.updates_received.items():
+            if update_data["model_weights"]:
+                all_weights.append(update_data["model_weights"])
+                # 假设每个客户端有相同的数据量
+                all_sample_counts.append(100)  # 模拟数据量
+                all_metrics.append({
+                    "accuracy": update_data["accuracy"],
+                    "loss": update_data["loss"]
+                })
         
-        # 2. 初始化全局模型（如果尚未初始化）
-        if self.prediction_models is None:
-            self._initialize_global_models()
-        
-        # 3. 准备训练就位指令
-        training_info = {
-            "type": "training_ready",
-            "model_version": self.model_version,
-            "state_prototypes": self.global_state_prototypes.tolist(),
-            "action_prototypes": self.global_action_prototypes.tolist(),
-            "N": self.N,
-            "M": self.M,
-            "embedding_dim": self.embedding_dim,
-            "round": 0,
-            "max_rounds": self.max_rounds
-        }
-        
-        # 4. 广播给所有客户端
-        broadcast_tasks = []
-        for client in self.clients.values():
-            if client.ws and client.status == "connected":
-                # 为每个客户端添加模型哈希
-                client_info = training_info.copy()
-                client_info["prediction_model_hashes"] = [
-                    self._get_model_hash(model) for model in self.prediction_models
-                ]
-                client_info["decision_model_hash"] = self._get_model_hash(self.decision_model)
-                
-                broadcast_tasks.append(
-                    client.ws.send(json.dumps(client_info))
-                )
-        
-        if broadcast_tasks:
-            await asyncio.gather(*broadcast_tasks, return_exceptions=True)
-        
-        self.logger.info(f"已向 {len(broadcast_tasks)} 个客户端发送训练就位指令")
-        
-        # 5. 开始第一轮训练
-        await self.start_training_round(0)
-
-    async def start_training_round(self, round_id: int):
-        """开始新一轮训练"""
-        self.is_training = True
-        self.current_round = TrainingRound(
-            round_id=round_id,
-            selected_clients=[],
-            model_version=self.model_version,
-            start_time=datetime.now(),
-            updates_received={}
-        )
-        
-        # 选择客户端（这里简单选择所有在线的）
-        selected_clients = []
-        for client_id, client in self.clients.items():
-            if client.ws and client.status == "connected":
-                selected_clients.append(client_id)
-                client.status = "training"
-        
-        if not selected_clients:
-            self.logger.warning("没有在线的客户端可供训练")
-            self.is_training = False
-            return
-        
-        self.current_round.selected_clients = selected_clients
-        
-        # 向选中的客户端发送模型
-        self.logger.info(f"开始第 {round_id} 轮训练，选中客户端: {selected_clients}")
-        
-        for client_id in selected_clients:
-            client = self.clients[client_id]
-            if client.ws:
-                try:
-                    # 发送模型分发指令（实际模型中，这里应发送模型权重或下载链接）
-                    await client.ws.send(json.dumps({
-                        "type": "model_distribution",
-                        "round": round_id,
-                        "model_version": self.model_version,
-                        "action": "download_and_train"
-                    }))
-                except Exception as e:
-                    self.logger.error(f"向客户端 {client_id} 发送模型失败: {e}")
-                    client.status = "offline"
-
-    async def handle_model_update(self, websocket: WebSocketServerProtocol, message: Dict):
-        """处理客户端上传的模型更新"""
-        client_id = message.get("client_id")
-        round_id = message.get("round")
-        updates = message.get("updates", {})
-        data_counts = message.get("data_counts", [])
-        
-        if (not self.current_round or 
-            self.current_round.round_id != round_id or
-            client_id not in self.current_round.selected_clients):
-            await websocket.send(json.dumps({
-                "type": "error",
-                "message": "无效的训练轮次或客户端"
-            }))
-            return
-        
-        # 记录更新
-        self.current_round.updates_received[client_id] = updates
-        
-        # 更新客户端数据量信息
-        if client_id in self.clients:
-            self.clients[client_id].data_counts = data_counts
-            self.clients[client_id].status = "completed"
-        
-        self.logger.info(f"收到客户端 {client_id} 第 {round_id} 轮的模型更新")
-        
-        # 确认接收
-        await websocket.send(json.dumps({
-            "type": "update_received",
-            "round": round_id,
-            "status": "success"
-        }))
-        
-        # 检查是否所有客户端都已完成
-        if len(self.current_round.updates_received) == len(self.current_round.selected_clients):
-            self.logger.info(f"第 {round_id} 轮所有客户端更新已收集，开始聚合")
-            await self.aggregate_and_proceed(round_id)
-
-    async def aggregate_and_proceed(self, round_id: int):
-        """聚合更新并进入下一轮或结束"""
-        # 聚合模型更新
-        state_updates, decision_update = self._aggregate_model_updates(
-            self.current_round.updates_received
-        )
-        
-        # 更新全局模型
-        self._update_global_models(state_updates, decision_update)
-        
-        # 保存训练轮次记录
-        self.training_rounds.append(self.current_round)
-        
-        # 检查是否继续下一轮
-        if round_id + 1 < self.max_rounds:
-            # 开始下一轮
-            await self.start_training_round(round_id + 1)
+        if all_weights:
+            # 聚合权重
+            aggregated_weights = self.model_aggregator.aggregate_weights(all_weights, all_sample_counts)
+            
+            # 聚合指标
+            aggregated_metrics = self.model_aggregator.aggregate_metrics(all_metrics, all_sample_counts)
+            
+            self.logger.medium(f"聚合了 {len(all_weights)} 个客户端的更新，指标: {aggregated_metrics}")
+            
+            # 更新全局原型
+            self._update_global_prototypes(aggregated_weights)
         else:
-            # 训练结束
-            self.is_training = False
-            self.logger.info(f"联邦训练完成，共 {round_id + 1} 轮")
-            
-            # 通知所有客户端训练完成
-            completion_msg = json.dumps({
-                "type": "training_complete",
-                "total_rounds": round_id + 1,
-                "final_version": self.model_version,
-                "message": "联邦训练已成功完成"
-            })
-            
-            broadcast_tasks = []
-            for client in self.clients.values():
-                if client.ws:
-                    broadcast_tasks.append(client.ws.send(completion_msg))
-            
-            if broadcast_tasks:
-                await asyncio.gather(*broadcast_tasks, return_exceptions=True)
+            self.logger.warning("没有有效的模型更新用于聚合")
+
+    def _update_global_prototypes(self, aggregated_weights: Dict):
+        """更新全局原型"""
+        # 这里应该使用聚合后的权重更新全局模型
+        # 简化实现：随机更新原型
+        self.global_state_prototypes = np.random.randn(self.N, self.embedding_dim).astype(np.float32)
+        self.logger.medium("全局原型已更新")
 
     async def handle_client_message(self, websocket: WebSocketServerProtocol, message: str):
         """处理客户端消息"""
         try:
-            data = json.loads(message)
-            msg_type = data.get("type")
+            message_data = json.loads(message)
+            msg_type = message_data.get("type")
             
-            handlers = {
-                "registration": self.handle_client_registration,
-                "cluster_upload": self.handle_cluster_upload,
-                "heartbeat": self.handle_heartbeat,
-                "start_training": self.handle_training_start,
-                "model_update": self.handle_model_update,
-                # 可以添加更多消息类型处理器
-            }
-            
-            if msg_type in handlers:
-                await handlers[msg_type](websocket, data)
+            if msg_type == "register_client":
+                await self.register_client(websocket, message_data)
+            elif msg_type == "send_local_prototypes":
+                await self.handle_client_prototypes(message_data)
+            elif msg_type == "model_update":
+                await self.handle_model_update(message_data)
+            elif msg_type == "status_update":
+                # 更新客户端状态
+                msg = StatusUpdateMessage(**message_data)
+                self.client_manager.update_client_status(msg.client_id, msg.status)
+                self.logger.shallow(f"客户端 {msg.client_id} 状态更新为: {msg.status}")
             else:
-                self.logger.warning(f"未知的消息类型: {msg_type}")
-                await websocket.send(json.dumps({
-                    "type": "error",
-                    "message": f"未知的消息类型: {msg_type}"
-                }))
-                
+                self.logger.warning(f"未知消息类型: {msg_type}")
         except json.JSONDecodeError:
-            self.logger.error("收到无效的JSON消息")
+            self.logger.error("解析客户端消息失败")
         except Exception as e:
-            self.logger.error(f"处理消息时出错: {e}", exc_info=True)
+            self.logger.error(f"处理客户端消息时出错: {e}")
 
-    async def client_handler(self, websocket: WebSocketServerProtocol):
-        """客户端连接处理器"""
-        client_id = None
+    async def handle_client_connection(self, websocket: WebSocketServerProtocol):
+        """处理客户端连接"""
+        self.logger.medium("新客户端连接")
         
         try:
             async for message in websocket:
                 await self.handle_client_message(websocket, message)
-                
         except ConnectionClosedOK:
-            self.logger.info(f"客户端连接正常关闭: {client_id}")
+            self.logger.medium("客户端连接正常关闭")
         except Exception as e:
-            self.logger.error(f"客户端处理器异常: {e}")
+            self.logger.error(f"处理客户端连接时出错: {e}")
         finally:
-            # 清理客户端状态
-            if client_id and client_id in self.clients:
-                self.clients[client_id].ws = None
-                self.clients[client_id].status = "offline"
-                self.logger.info(f"客户端 {client_id} 已断开")
-
-    async def heartbeat_checker(self):
-        """定期检查客户端心跳"""
-        while True:
-            await asyncio.sleep(self.heartbeat_interval)
-            now = datetime.now()
-            
-            for client_id, client in list(self.clients.items()):
-                time_diff = (now - client.last_heartbeat).total_seconds()
-                
-                if time_diff > self.client_timeout:
-                    self.logger.warning(f"客户端 {client_id} 心跳超时，标记为离线")
-                    client.status = "offline"
-                    if client.ws:
-                        try:
-                            await client.ws.close()
-                        except:
-                            pass
-                    client.ws = None
+            # 连接断开时清理
+            pass
 
     async def run(self):
         """运行服务器"""
-        self.logger.info(f"启动联邦聚类服务器在 {self.host}:{self.port}")
+        self.logger.medium(f"启动联邦学习服务器，地址: {self.host}:{self.port}")
         
-        # 启动心跳检查任务
-        heartbeat_task = asyncio.create_task(self.heartbeat_checker())
+        # 启动心跳监控
+        self.client_manager.start_heartbeat_monitoring()
+        
+        # 启动训练任务
+        training_task = asyncio.create_task(self.start_federated_training())
         
         # 启动WebSocket服务器
-        async with serve(
-            self.client_handler,
-            self.host,
-            self.port,
-            ping_interval=20,
-            ping_timeout=40
-        ):
-            self.logger.info("服务器已启动，等待客户端连接...")
-            await asyncio.Future()  # 永久运行
+        async with serve(self.handle_client_connection, self.host, self.port) as server:
+            self.logger.medium(f"WebSocket服务器已启动，监听 {self.host}:{self.port}")
+            
+            # 等待服务器和训练任务
+            await server.wait_closed()
+            await training_task
 
-def main():
-    """主函数"""
-    server = FederatedClusteringServer(host="0.0.0.0", port=8765)
+    def stop(self):
+        """停止服务器"""
+        self.logger.medium("停止服务器")
+        self.client_manager.cleanup()
+
+
+# 主程序入口
+if __name__ == "__main__":
+    server = FederatedClusteringServer()
     
     try:
         asyncio.run(server.run())
     except KeyboardInterrupt:
-        print("\n服务器正在关闭...")
-    except Exception as e:
-        logging.error(f"服务器运行异常: {e}")
-
-if __name__ == "__main__":
-    main()
+        print("服务器被用户中断")
+        server.stop()
