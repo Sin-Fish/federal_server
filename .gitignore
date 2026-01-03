@@ -1,0 +1,62 @@
+# Python generated file
+*.pyc
+*.pyo
+*.pyd
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local configuration files
+config.local
+*.local
+
+# Logs
+*.log
+logs/
+
+# Data files (model weights, aggregated models)
+*.json
+*.csv
+*.data
+*.bin
+data/
+aggregated_models/
+model_weights/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+embeding_model/

@@ -18,25 +18,20 @@ import torch.nn as nn
 from websockets.server import serve, WebSocketServerProtocol
 from websockets.exceptions import ConnectionClosedOK
 
-# 导入自定义模块
-try:
-    from federal_common.protocol import (
-        RegisterMessage, 
-        StatusUpdateMessage, 
-        DataSubmissionMessage, 
-        ClientPrototypesMessage, 
-        ModelUpdateMessage
-    )
-    from federal_server.config import Config
-    from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
-    from federal_server.model_aggregator import ModelAggregator, AggregationResult
-    from federal_common.util.logger import get_logger
-    from federal_common.model.base_models import PredictionLSTM, DecisionLSTM
-except ImportError as e:
-    print(f"导入模块失败: {e}")
-    # 临时定义，确保代码可运行
-    class EmbeddingModel:
-        def get_dimension(self): return 384
+# 导入自定义模块 - 使用本地副本
+from federal_server.federal_common.protocol import (
+    RegisterMessage, 
+    StatusUpdateMessage, 
+    DataSubmissionMessage, 
+    ClientPrototypesMessage, 
+    ModelUpdateMessage
+)
+from federal_server.config import Config
+from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
+from federal_server.model_aggregator import ModelAggregator, AggregationResult
+from federal_server.federal_common.util.logger import get_logger
+from federal_server.federal_common.model.base_models import PredictionLSTM, DecisionLSTM
+from federal_server.federal_common.util.schedule import AsyncScheduler
 
 
 class FederatedClusteringServer:
@@ -77,6 +72,9 @@ class FederatedClusteringServer:
         
         # 初始化
         self._initialize_system()
+        
+        # 创建调度器用于联邦训练任务
+        self.scheduler = AsyncScheduler(logger=self.logger)
 
     def _load_embedding_model(self):
         """加载嵌入模型"""
@@ -171,55 +169,58 @@ class FederatedClusteringServer:
     async def start_federated_training(self):
         """开始联邦训练"""
         self.logger.medium("开始联邦训练过程")
-        
         for round_num in range(self.max_rounds):
-            self.logger.medium(f"开始第 {round_num + 1} 轮联邦训练")
-            
-            # 选择参与训练的客户端
-            qualified_clients = self.client_manager.get_qualified_clients()
-            if not qualified_clients:
-                self.logger.warning("没有符合条件的客户端参与训练")
-                break
-            
-            selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
-            
-            # 创建训练轮次
-            training_round = TrainingRound(
-                round_id=round_num,
-                selected_clients=selected_client_ids,
-                model_version=self.model_version,
-                start_time=datetime.now()
+            # 将每一轮训练作为独立任务提交给调度器
+            self.scheduler.add_job(
+                self._run_training_round,
+                args=[round_num],
+                delay=round_num * 60  # 每轮间隔60秒，可根据需要调整
             )
-            self.client_manager.current_round = training_round
-            
-            # 发送全局原型给选中的客户端
-            for client_id in selected_client_ids:
-                client_info = self.client_manager.get_client(client_id)
-                if client_info and client_info.ws:
-                    try:
-                        message = {
-                            "type": "request_model_update",
-                            "global_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
-                            "round_id": round_num
-                        }
-                        await client_info.ws.send(json.dumps(message))
-                    except Exception as e:
-                        self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
-            
-            # 等待收集足够的更新
-            await self._wait_for_model_updates()
-            
-            # 聚合模型更新
-            await self._aggregate_model_updates()
-            
-            self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
-        
-        self.logger.medium("联邦训练过程完成")
+        # 启动调度器并等待所有任务完成
+        await self.scheduler.start()
 
-    async def _wait_for_model_updates(self):
-        """等待模型更新"""
-        # 等待一定时间收集更新
+    async def _run_training_round(self, round_num: int):
+        """执行单轮联邦训练"""
+        self.logger.medium(f"开始第 {round_num + 1} 轮联邦训练")
+        
+        # 选择参与训练的客户端
+        qualified_clients = self.client_manager.get_qualified_clients()
+        if not qualified_clients:
+            self.logger.warning("没有符合条件的客户端参与训练")
+            return
+        
+        selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
+        
+        # 创建训练轮次
+        training_round = TrainingRound(
+            round_id=round_num,
+            selected_clients=selected_client_ids,
+            model_version=self.model_version,
+            start_time=datetime.now()
+        )
+        self.client_manager.current_round = training_round
+        
+        # 发送全局原型给选中的客户端
+        for client_id in selected_client_ids:
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws:
+                try:
+                    message = {
+                        "type": "request_model_update",
+                        "global_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
+                        "round_id": round_num
+                    }
+                    await client_info.ws.send(json.dumps(message))
+                except Exception as e:
+                    self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
+        
+        # 等待收集足够的更新
         await asyncio.sleep(30)  # 等待30秒
+        
+        # 聚合模型更新
+        await self._aggregate_model_updates()
+        
+        self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
 
     async def _aggregate_model_updates(self):
         """聚合模型更新"""
