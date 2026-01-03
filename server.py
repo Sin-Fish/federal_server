@@ -9,6 +9,7 @@ import logging
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 from sklearn.cluster import KMeans, DBSCAN
@@ -219,6 +220,9 @@ class FederatedClusteringServer:
             
             self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             
+            # 更新客户端状态为已完成
+            self.client_manager.update_client_status(msg.client_id, "completed")
+            
             # 这里可以存储模型更新以供聚合
             if self.client_manager.current_round and msg.client_id in self.client_manager.current_round.selected_clients:
                 if self.client_manager.current_round.updates_received is None:
@@ -311,6 +315,45 @@ class FederatedClusteringServer:
             self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
         
         self.logger.medium("联邦训练过程完成")
+
+    async def federated_training_process(self):
+        """联邦训练主过程"""
+        self.logger.info("开始联邦训练过程")
+        self.is_training = True
+        
+        try:
+            # 执行联邦双聚类
+            self.logger.info("执行联邦双聚类...")
+            self._perform_federated_clustering()
+            
+            # 初始化全局模型
+            self._initialize_global_models()
+            
+            # 执行多轮联邦训练
+            for round_num in range(1, self.training_rounds + 1):
+                self.current_round_num = round_num
+                self.logger.info(f"开始第 {round_num} 轮联邦训练")
+                
+                # 开始训练轮次
+                await self._start_training_round()
+                
+                # 等待模型更新
+                await self._wait_for_model_updates()
+                
+                # 聚合模型更新
+                await self._aggregate_model_updates()
+                
+                self.logger.info(f"第 {round_num} 轮联邦训练完成")
+            
+            self.logger.info("联邦训练过程完成")
+            
+            # 保存最终的全局模型
+            self._save_global_models()
+            
+        except Exception as e:
+            self.logger.error(f"联邦训练过程中发生错误: {e}")
+        finally:
+            self.is_training = False
 
     async def _send_global_models_and_wait_for_ready(self, selected_client_ids: List[str], round_num: int):
         """向选中的客户端发送全局模型，等待它们准备就绪"""
@@ -469,14 +512,63 @@ class FederatedClusteringServer:
         self.logger.medium("根据新的全局原型重新初始化了全局模型")
 
     async def _wait_for_model_updates(self):
-        """等待模型更新"""
-        # 等待一定时间收集更新
-        await asyncio.sleep(60)  # 等待60秒
+        """等待模型更新，直到所有选中的客户端都完成训练或超时"""
+        if not self.client_manager.current_round:
+            self.logger.warning("没有当前训练轮次，跳过等待模型更新")
+            return
+        
+        selected_client_ids = self.client_manager.current_round.selected_clients
+        if not selected_client_ids:
+            self.logger.warning("没有选中的客户端，跳过等待模型更新")
+            return
+        
+        self.logger.medium(f"等待 {len(selected_client_ids)} 个客户端上传模型更新...")
+        
+        # 检查哪些客户端已经上传了更新
+        updated_clients = set()
+        max_wait_time = 180  # 最大等待时间（秒）
+        wait_interval = 2      # 检查间隔（秒）
+        elapsed_time = 0
+        
+        while elapsed_time < max_wait_time:
+            # 检查哪些客户端已经上传了更新
+            for client_id in selected_client_ids:
+                if client_id in updated_clients:
+                    continue  # 已经上传，跳过检查
+                
+                if client_id in self.client_manager.current_round.updates_received:
+                    updated_clients.add(client_id)
+                    self.logger.medium(f"客户端 {client_id} 已上传模型更新")
+            
+            if len(updated_clients) >= len(selected_client_ids):
+                self.logger.medium("所有客户端都已上传模型更新")
+                return  # 所有客户端都已完成更新
+            
+            await asyncio.sleep(wait_interval)
+            elapsed_time += wait_interval
+        
+        # 超时处理，记录哪些客户端没有响应
+        unresponsive_clients = set(selected_client_ids) - updated_clients
+        if unresponsive_clients:
+            self.logger.warning(f"等待超时，以下客户端未上传模型更新: {unresponsive_clients}")
+            # 仍然重置这些客户端的状态，以便它们可以参与后续训练
+            for client_id in unresponsive_clients:
+                client_info = self.client_manager.get_client(client_id)
+                if client_info:
+                    client_info.status = "connected"
+                    client_info.last_heartbeat = datetime.now()
 
     async def _aggregate_model_updates(self):
         """聚合模型更新"""
         if not self.client_manager.current_round or not self.client_manager.current_round.updates_received:
             self.logger.warning("没有收到模型更新进行聚合")
+            # 即使没有收到更新，也要重置参与当前轮次的客户端状态
+            if self.client_manager.current_round:
+                for client_id in self.client_manager.current_round.selected_clients:
+                    # 重置客户端状态为connected，以便参与下一轮训练
+                    client_info = self.client_manager.get_client(client_id)
+                    if client_info:
+                        client_info.status = "connected"
             return
         
         # 提取所有客户端的预测模型更新
@@ -520,6 +612,15 @@ class FederatedClusteringServer:
             self._update_global_decision_model(aggregated_decision_weights)
             self.logger.medium(f"聚合了 {len(decision_updates)} 个客户端的决策模型更新")
 
+        # 重置参与当前轮次的客户端状态为connected，以便参与下一轮训练
+        for client_id in self.client_manager.current_round.selected_clients:
+            client_info = self.client_manager.get_client(client_id)
+            if client_info:
+                client_info.status = "connected"
+                # 更新最后心跳时间，避免被超时移除
+                client_info.last_heartbeat = datetime.now()
+                self.logger.medium(f"重置客户端 {client_id} 状态为connected，准备参与后续训练")
+
     def _update_global_prediction_model(self, proto_id: int, aggregated_weights: Dict):
         """更新全局预测模型"""
         if self.prediction_models is not None and proto_id < len(self.prediction_models):
@@ -553,6 +654,27 @@ class FederatedClusteringServer:
         # 简化实现：随机更新原型
         self.global_state_prototypes = np.random.randn(self.N, self.embedding_dim).astype(np.float32)
         self.logger.medium("全局原型已更新")
+
+    def _save_global_models(self):
+        """保存全局模型到本地"""
+        # 确保模型保存目录存在
+        save_dir = Path(Config.MODEL_SAVE_PATH) / f"global_model_round_{self.current_round_num}"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        
+        # 保存预测模型
+        for i, model in enumerate(self.prediction_models):
+            model_path = save_dir / f"global_prediction_model_{i}.pth"
+            torch.save(model.state_dict(), model_path)
+        
+        # 保存决策模型
+        decision_model_path = save_dir / "global_decision_model.pth"
+        torch.save(self.decision_model.state_dict(), decision_model_path)
+        
+        # 保存全局原型
+        np.save(save_dir / "global_state_prototypes.npy", self.global_state_prototypes)
+        np.save(save_dir / "global_action_prototypes.npy", self.global_action_prototypes)
+        
+        self.logger.info(f"全局模型已保存到 {save_dir}")
 
     async def handle_client_message(self, websocket: WebSocketServerProtocol, message: str):
         """处理客户端消息"""

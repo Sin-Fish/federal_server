@@ -86,7 +86,13 @@ class ClientManager:
         
         for client_id, client_info in self.clients.items():
             time_diff = (current_time - client_info.last_heartbeat).total_seconds()
-            if time_diff <= self.client_timeout and client_info.status != "offline":
+            # 对于正在训练的客户端，延长超时时间
+            timeout_threshold = self.client_timeout
+            if client_info.status in ["training", "waiting_for_ready", "ready"]:
+                # 训练中的客户端使用更长的超时时间
+                timeout_threshold = self.client_timeout * 3  # 3倍超时时间
+            
+            if time_diff <= timeout_threshold and client_info.status != "offline":
                 qualified_clients.append(client_info)
             else:
                 # 标记客户端为离线
@@ -119,7 +125,13 @@ class ClientManager:
                 # 检查客户端超时
                 for client_id, client_info in list(self.clients.items()):
                     time_diff = (current_time - client_info.last_heartbeat).total_seconds()
-                    if time_diff > self.client_timeout:
+                    # 对于正在训练的客户端，延长超时时间
+                    timeout_threshold = self.client_timeout
+                    if client_info.status in ["training", "waiting_for_ready", "ready"]:
+                        # 训练中的客户端使用更长的超时时间
+                        timeout_threshold = self.client_timeout * 3  # 3倍超时时间
+                    
+                    if time_diff > timeout_threshold:
                         self.logger.warning(f"客户端 {client_id} 超时，从管理器中移除")
                         self.remove_client(client_id)
                 
