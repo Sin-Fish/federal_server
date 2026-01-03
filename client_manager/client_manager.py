@@ -7,7 +7,6 @@ from datetime import datetime
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass
 import numpy as np
-import logging
 
 
 @dataclass
@@ -36,7 +35,7 @@ class TrainingRound:
 class ClientManager:
     """客户端管理器，负责管理连接的客户端"""
     
-    def __init__(self, heartbeat_interval: int = 30, client_timeout: int = 60, logger: logging.Logger = None):
+    def __init__(self, heartbeat_interval: int = 30, client_timeout: int = 60, logger: Any = None):
         self.clients: Dict[str, ClientInfo] = {}
         self.training_rounds: List[TrainingRound] = []
         self.current_round: Optional[TrainingRound] = None
@@ -45,7 +44,7 @@ class ClientManager:
         self.heartbeat_interval = heartbeat_interval  # 心跳检测间隔（秒）
         self.client_timeout = client_timeout          # 客户端超时时间（秒）
         
-        self.logger = logger or logging.getLogger("ClientManager")
+        self.logger = logger
         
         # 启动心跳检测任务
         self.heartbeat_task = None
@@ -58,14 +57,16 @@ class ClientManager:
             data_fingerprint=data_fingerprint
         )
         self.clients[client_id] = client_info
-        self.logger.info(f"客户端 {client_id} 已添加到管理器")
+        if self.logger:
+            self.logger.medium(f"客户端 {client_id} 已添加到管理器")
         return client_info
     
     def remove_client(self, client_id: str):
         """移除客户端"""
         if client_id in self.clients:
             del self.clients[client_id]
-            self.logger.info(f"客户端 {client_id} 已从管理器移除")
+            if self.logger:
+                self.logger.medium(f"客户端 {client_id} 已从管理器移除")
     
     def get_client(self, client_id: str) -> Optional[ClientInfo]:
         """获取客户端信息"""
@@ -90,7 +91,8 @@ class ClientManager:
             else:
                 # 标记客户端为离线
                 client_info.status = "offline"
-                self.logger.info(f"客户端 {client_id} 已超时，标记为离线")
+                if self.logger:
+                    self.logger.medium(f"客户端 {client_id} 已超时，标记为离线")
         
         return qualified_clients
     
@@ -99,47 +101,39 @@ class ClientManager:
         prototype_info = {}
         
         for client_id, client_info in self.clients.items():
-            if client_info.state_centers is not None or client_info.action_centers is not None:
+            if client_info.state_centers is not None and client_info.action_centers is not None:
                 prototype_info[client_id] = {
-                    'state_centers': client_info.state_centers.tolist() if client_info.state_centers is not None else None,
-                    'action_centers': client_info.action_centers.tolist() if client_info.action_centers is not None else None,
-                    'data_counts': client_info.data_counts
+                    "state_count": len(client_info.state_centers),
+                    "action_count": len(client_info.action_centers),
+                    "data_fingerprint": client_info.data_fingerprint
                 }
         
         return prototype_info
     
-    def start_heartbeat_monitoring(self):
-        """启动心跳监控任务"""
-        if self.heartbeat_task is None or self.heartbeat_task.done():
-            self.heartbeat_task = asyncio.create_task(self._heartbeat_monitoring_loop())
-    
-    async def _heartbeat_monitoring_loop(self):
-        """心跳监控循环"""
+    async def _heartbeat_monitor(self):
+        """心跳监控协程"""
         while True:
             try:
+                current_time = datetime.now()
+                
+                # 检查客户端超时
+                for client_id, client_info in list(self.clients.items()):
+                    time_diff = (current_time - client_info.last_heartbeat).total_seconds()
+                    if time_diff > self.client_timeout:
+                        self.logger.warning(f"客户端 {client_id} 超时，从管理器中移除")
+                        self.remove_client(client_id)
+                
                 await asyncio.sleep(self.heartbeat_interval)
-                self._check_client_timeouts()
-            except asyncio.CancelledError:
-                self.logger.info("心跳监控任务已取消")
-                break
             except Exception as e:
                 self.logger.error(f"心跳监控过程中发生错误: {e}")
+                await asyncio.sleep(self.heartbeat_interval)
     
-    def _check_client_timeouts(self):
-        """检查客户端是否超时"""
-        current_time = datetime.now()
-        
-        for client_id, client_info in self.clients.items():
-            time_diff = (current_time - client_info.last_heartbeat).total_seconds()
-            if time_diff > self.client_timeout:
-                client_info.status = "offline"
-                self.logger.info(f"客户端 {client_id} 已超时，标记为离线")
-    
-    def stop_heartbeat_monitoring(self):
-        """停止心跳监控"""
-        if self.heartbeat_task and not self.heartbeat_task.done():
-            self.heartbeat_task.cancel()
+    def start_heartbeat_monitoring(self):
+        """启动心跳监控"""
+        if self.heartbeat_task is None or self.heartbeat_task.done():
+            self.heartbeat_task = asyncio.create_task(self._heartbeat_monitor())
     
     def cleanup(self):
         """清理资源"""
-        self.stop_heartbeat_monitoring()
+        if self.heartbeat_task and not self.heartbeat_task.done():
+            self.heartbeat_task.cancel()

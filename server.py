@@ -75,8 +75,7 @@ class FederatedClusteringServer:
         # 标志位，用于控制是否开始训练
         self.training_started = False
         self.training_task = None
-        
-        
+
     def _load_embedding_model(self):
         """加载嵌入模型"""
         # 这里应该加载实际的嵌入模型
@@ -99,7 +98,13 @@ class FederatedClusteringServer:
     async def register_client(self, websocket: WebSocketServerProtocol, message_data: Dict):
         """注册新客户端"""
         try:
-            msg = RegisterMessage(**message_data)
+            # 直接从字典创建RegisterMessage对象，而不是尝试从message_data获取
+            msg = RegisterMessage(
+                client_id=message_data.get('client_id'),
+                data_fingerprint=message_data.get('data_fingerprint'),
+                sample_count=message_data.get('sample_count'),
+                embedding_version=message_data.get('embedding_version')
+            )
             
             # 添加客户端到管理器
             client_info = self.client_manager.add_client(
@@ -121,7 +126,7 @@ class FederatedClusteringServer:
             self.logger.error(f"注册客户端失败: {e}")
             response = {
                 "type": "registration_confirmed",
-                "client_id": msg.get("client_id", "unknown"),
+                "client_id": message_data.get("client_id", "unknown"),
                 "status": "failed",
                 "error": str(e)
             }
@@ -130,7 +135,12 @@ class FederatedClusteringServer:
     async def handle_client_prototypes(self, message_data: Dict):
         """处理客户端原型数据"""
         try:
-            msg = ClientPrototypesMessage(**message_data)
+            # 直接从字典创建ClientPrototypesMessage对象
+            msg = ClientPrototypesMessage(
+                client_id=message_data.get('client_id'),
+                state_prototypes=message_data.get('state_prototypes'),
+                action_prototypes=message_data.get('action_prototypes')
+            )
             
             # 获取客户端信息
             client_info = self.client_manager.get_client(msg.client_id)
@@ -152,7 +162,14 @@ class FederatedClusteringServer:
     async def handle_model_update(self, message_data: Dict):
         """处理模型更新"""
         try:
-            msg = ModelUpdateMessage(**message_data)
+            # 直接从字典创建ModelUpdateMessage对象
+            msg = ModelUpdateMessage(
+                client_id=message_data.get('client_id'),
+                prototype_id=message_data.get('prototype_id'),
+                model_weights=message_data.get('model_weights'),
+                accuracy=message_data.get('accuracy'),
+                loss=message_data.get('loss')
+            )
             
             self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             
@@ -182,6 +199,32 @@ class FederatedClusteringServer:
                     }
         except Exception as e:
             self.logger.error(f"处理模型更新失败: {e}")
+
+    async def start_training_request(self, message_data: Dict):
+        """处理开始训练请求"""
+        if self.training_started:
+            self.logger.warning("训练已经开始了")
+            return
+
+        self.logger.medium("收到开始训练请求")
+        self.training_started = True
+        
+        # 启动训练任务
+        self.training_task = asyncio.create_task(self.start_federated_training())
+        
+        # 发送确认消息
+        response = {
+            "type": "start_training_confirmed",
+            "status": "success"
+        }
+        
+        # 尝试发送给所有已连接的客户端
+        for client_id, client_info in self.client_manager.clients.items():
+            if client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(response))
+                except Exception as e:
+                    self.logger.error(f"发送开始训练确认消息给客户端 {client_id} 失败: {e}")
 
     async def start_federated_training(self):
         """开始联邦训练"""
@@ -342,45 +385,23 @@ class FederatedClusteringServer:
                 await self.handle_client_prototypes(message_data)
             elif msg_type == "model_update":
                 await self.handle_model_update(message_data)
-            elif msg_type == "status_update":
-                # 更新客户端状态
-                msg = StatusUpdateMessage(**message_data)
-                self.client_manager.update_client_status(msg.client_id, msg.status)
-                self.logger.shallow(f"客户端 {msg.client_id} 状态更新为: {msg.status}")
             elif msg_type == "start_training_request":
                 await self.start_training_request(message_data)
+            elif msg_type == "status_update":
+                # 更新客户端状态
+                client_id = message_data.get("client_id")
+                status = message_data.get("status")
+                self.client_manager.update_client_status(client_id, status)
+                self.logger.shallow(f"客户端 {client_id} 状态更新为: {status}")
+            elif msg_type == "registration_confirmed":
+                # 处理注册确认消息（通常来自客户端）
+                self.logger.medium(f"收到注册确认消息: {message_data}")
             else:
                 self.logger.warning(f"未知消息类型: {msg_type}")
         except json.JSONDecodeError:
             self.logger.error("解析客户端消息失败")
         except Exception as e:
             self.logger.error(f"处理客户端消息时出错: {e}")
-
-    async def start_training_request(self, message_data: Dict):
-        """处理开始训练请求"""
-        if self.training_started:
-            self.logger.warning("训练已经开始了")
-            return
-
-        self.logger.medium("收到开始训练请求")
-        self.training_started = True
-        
-        # 启动训练任务
-        self.training_task = asyncio.create_task(self.start_federated_training())
-        
-        # 发送确认消息
-        response = {
-            "type": "start_training_confirmed",
-            "status": "success"
-        }
-        
-        # 尝试发送给所有已连接的客户端
-        for client_id, client_info in self.client_manager.clients.items():
-            if client_info.ws:
-                try:
-                    await client_info.ws.send(json.dumps(response))
-                except Exception as e:
-                    self.logger.error(f"发送开始训练确认消息给客户端 {client_id} 失败: {e}")
 
     async def handle_client_connection(self, websocket: WebSocketServerProtocol):
         """处理客户端连接"""
