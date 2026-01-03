@@ -31,15 +31,12 @@ try:
     from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
     from federal_server.model_aggregator import ModelAggregator, AggregationResult
     from federal_common.util.logger import get_logger
+    from federal_common.model.base_models import PredictionLSTM, DecisionLSTM
 except ImportError as e:
     print(f"导入模块失败: {e}")
     # 临时定义，确保代码可运行
     class EmbeddingModel:
         def get_dimension(self): return 384
-    class PredictionLSTM(nn.Module):
-        def __init__(self, input_dim, output_dim): super().__init__()
-    class DecisionLSTM(nn.Module):
-        def __init__(self, input_dim, output_dim): super().__init>()
 
 
 class FederatedClusteringServer:
