@@ -24,7 +24,8 @@ from federal_common.protocol import (
     StatusUpdateMessage, 
     DataSubmissionMessage, 
     ClientPrototypesMessage, 
-    ModelUpdateMessage
+    ModelUpdateMessage,
+    ReadyConfirmationMessage
 )
 from config.config import Config
 from client_manager.client_manager import ClientManager, ClientInfo, TrainingRound
@@ -298,8 +299,8 @@ class FederatedClusteringServer:
             )
             self.client_manager.current_round = training_round
             
-            # 发送全局原型和模型给选中的客户端
-            await self._send_training_ready_to_clients(selected_client_ids, round_num)
+            # 发送全局原型和模型给选中的客户端，等待准备就绪
+            await self._send_global_models_and_wait_for_ready(selected_client_ids, round_num)
             
             # 等待收集足够的更新
             await self._wait_for_model_updates()
@@ -310,6 +311,117 @@ class FederatedClusteringServer:
             self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
         
         self.logger.medium("联邦训练过程完成")
+
+    async def _send_global_models_and_wait_for_ready(self, selected_client_ids: List[str], round_num: int):
+        """向选中的客户端发送全局模型，等待它们准备就绪"""
+        # 准备全局模型权重
+        global_prediction_weights = []
+        if self.prediction_models is not None:
+            for i, model in enumerate(self.prediction_models):
+                weights = {}
+                for name, param in model.named_parameters():
+                    weights[name] = param.detach().cpu().numpy().tolist()
+                global_prediction_weights.append(weights)
+
+        global_decision_weights = {}
+        if self.decision_model is not None:
+            for name, param in self.decision_model.named_parameters():
+                global_decision_weights[name] = param.detach().cpu().numpy().tolist()
+
+        # 发送全局模型给选中的客户端
+        for client_id in selected_client_ids:
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws:
+                try:
+                    message = {
+                        "type": "training_ready",
+                        "global_state_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
+                        "global_action_prototypes": self.global_action_prototypes.tolist() if self.global_action_prototypes is not None else [],
+                        "global_prediction_weights": global_prediction_weights,
+                        "global_decision_weights": global_decision_weights,
+                        "round_id": round_num,
+                        "N": self.N,
+                        "M": self.M,
+                        "model_version": self.model_version,
+                        # 添加模型结构参数
+                        "prediction_model_params": {
+                            "input_dim": self.embedding_dim,
+                            "output_dim": self.M,
+                            "hidden_dim": 128,
+                            "num_layers": 2
+                        },
+                        "decision_model_params": {
+                            "input_dim": self.embedding_dim,
+                            "output_dim": self.N,
+                            "hidden_dim": 128,
+                            "num_layers": 2
+                        }
+                    }
+                    await client_info.ws.send(json.dumps(message))
+                    # 更新客户端状态为等待准备
+                    self.client_manager.update_client_status(client_id, "waiting_for_ready")
+                except Exception as e:
+                    self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
+                    self.client_manager.update_client_status(client_id, "offline")
+
+        # 等待所有客户端准备就绪
+        await self._wait_for_all_clients_ready(selected_client_ids)
+        
+        # 所有客户端都准备就绪后，发送开始训练指令
+        await self._send_start_training_to_clients(selected_client_ids)
+
+    async def _wait_for_all_clients_ready(self, selected_client_ids: List[str]):
+        """等待所有客户端准备就绪"""
+        self.logger.medium(f"等待 {len(selected_client_ids)} 个客户端准备就绪...")
+        
+        # 检查哪些客户端已经准备就绪
+        ready_clients = set()
+        max_wait_time = 120  # 最大等待时间（秒）
+        wait_interval = 1    # 检查间隔（秒）
+        elapsed_time = 0
+        
+        while elapsed_time < max_wait_time:
+            for client_id in selected_client_ids:
+                if client_id in ready_clients:
+                    continue  # 已经准备就绪，跳过检查
+                    
+                client_info = self.client_manager.get_client(client_id)
+                if client_info and client_info.status == "ready":
+                    ready_clients.add(client_id)
+                    self.logger.medium(f"客户端 {client_id} 已准备就绪")
+            
+            if len(ready_clients) == len(selected_client_ids):
+                self.logger.medium("所有客户端都已准备就绪")
+                return  # 所有客户端都准备就绪
+            
+            await asyncio.sleep(wait_interval)
+            elapsed_time += wait_interval
+        
+        # 超时处理
+        unready_clients = set(selected_client_ids) - ready_clients
+        if unready_clients:
+            self.logger.warning(f"等待超时，以下客户端未准备就绪: {unready_clients}")
+            # 移除未准备就绪的客户端
+            for client_id in unready_clients:
+                self.client_manager.update_client_status(client_id, "offline")
+
+    async def _send_start_training_to_clients(self, selected_client_ids: List[str]):
+        """向选中的客户端发送开始训练指令"""
+        self.logger.medium(f"向 {len(selected_client_ids)} 个客户端发送开始训练指令")
+        
+        for client_id in selected_client_ids:
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws and client_info.status != "offline":
+                try:
+                    message = {
+                        "type": "start_training_request",
+                        "round_id": self.client_manager.current_round.round_id
+                    }
+                    await client_info.ws.send(json.dumps(message))
+                    self.client_manager.update_client_status(client_id, "training")
+                except Exception as e:
+                    self.logger.error(f"发送开始训练指令给客户端 {client_id} 失败: {e}")
+                    self.client_manager.update_client_status(client_id, "offline")
 
     async def _perform_federated_clustering(self):
         """执行联邦双聚类，生成全局原型"""
@@ -355,54 +467,6 @@ class FederatedClusteringServer:
         # 根据新的全局原型重新初始化全局模型
         self._initialize_global_models()
         self.logger.medium("根据新的全局原型重新初始化了全局模型")
-
-    async def _send_training_ready_to_clients(self, selected_client_ids: List[str], round_num: int):
-        """向选中的客户端发送训练就绪指令，包含全局原型和模型权重"""
-        for client_id in selected_client_ids:
-            client_info = self.client_manager.get_client(client_id)
-            if client_info and client_info.ws:
-                try:
-                    # 准备全局模型权重
-                    global_prediction_weights = []
-                    if self.prediction_models is not None:
-                        for i, model in enumerate(self.prediction_models):
-                            weights = {}
-                            for name, param in model.named_parameters():
-                                weights[name] = param.detach().cpu().numpy().tolist()
-                            global_prediction_weights.append(weights)
-                    
-                    global_decision_weights = {}
-                    if self.decision_model is not None:
-                        for name, param in self.decision_model.named_parameters():
-                            global_decision_weights[name] = param.detach().cpu().numpy().tolist()
-                    
-                    message = {
-                        "type": "training_ready",
-                        "global_state_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
-                        "global_action_prototypes": self.global_action_prototypes.tolist() if self.global_action_prototypes is not None else [],
-                        "global_prediction_weights": global_prediction_weights,
-                        "global_decision_weights": global_decision_weights,
-                        "round_id": round_num,
-                        "N": self.N,  # 状态原型数
-                        "M": self.M,  # 动作原型数
-                        "model_version": self.model_version,
-                        # 添加模型结构参数
-                        "prediction_model_params": {
-                            "input_dim": self.embedding_dim,
-                            "output_dim": self.M,
-                            "hidden_dim": 128,
-                            "num_layers": 2
-                        },
-                        "decision_model_params": {
-                            "input_dim": self.embedding_dim,
-                            "output_dim": self.N,
-                            "hidden_dim": 128,
-                            "num_layers": 2
-                        }
-                    }
-                    await client_info.ws.send(json.dumps(message))
-                except Exception as e:
-                    self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
 
     async def _wait_for_model_updates(self):
         """等待模型更新"""
@@ -510,15 +574,52 @@ class FederatedClusteringServer:
                 status = message_data.get("status")
                 self.client_manager.update_client_status(client_id, status)
                 self.logger.shallow(f"客户端 {client_id} 状态更新为: {status}")
+            elif msg_type == "client_ready":
+                # 处理客户端就绪确认消息
+                await self.handle_client_ready(message_data)
             elif msg_type == "registration_confirmed":
                 # 处理注册确认消息（通常来自客户端）
                 self.logger.medium(f"收到注册确认消息: {message_data}")
+            elif msg_type == "training_completed":
+                # 处理训练完成消息
+                client_id = message_data.get("client_id")
+                round_id = message_data.get("round_id")
+                accuracy = message_data.get("accuracy")
+                loss = message_data.get("loss")
+                self.logger.medium(f"客户端 {client_id} 完成第 {round_id} 轮训练 - 准确率: {accuracy}, 损失: {loss}")
+            elif msg_type == "heartbeat":
+                # 处理心跳消息
+                client_id = message_data.get("client_id")
+                timestamp = message_data.get("timestamp")
+                self.client_manager.update_client_status(client_id, "online")
+                self.logger.shallow(f"收到客户端 {client_id} 的心跳 - 时间: {timestamp}")
             else:
                 self.logger.warning(f"未知消息类型: {msg_type}")
         except json.JSONDecodeError:
             self.logger.error("解析客户端消息失败")
         except Exception as e:
             self.logger.error(f"处理客户端消息时出错: {e}")
+
+    async def handle_client_ready(self, message_data: Dict):
+        """处理客户端就绪确认消息"""
+        try:
+            # 直接从字典创建ReadyConfirmationMessage对象
+            msg = ReadyConfirmationMessage(
+                client_id=message_data.get('client_id'),
+                timestamp=message_data.get('timestamp'),
+                request_id=message_data.get('request_id')
+            )
+            
+            client_info = self.client_manager.get_client(msg.client_id)
+            if not client_info:
+                self.logger.error(f"找不到客户端: {msg.client_id}")
+                return
+            
+            # 更新客户端状态为就绪
+            self.client_manager.update_client_status(msg.client_id, "ready")
+            self.logger.medium(f"客户端 {msg.client_id} 已确认准备就绪")
+        except Exception as e:
+            self.logger.error(f"处理客户端就绪确认消息失败: {e}")
 
     async def handle_client_connection(self, websocket: WebSocketServerProtocol):
         """处理客户端连接"""
