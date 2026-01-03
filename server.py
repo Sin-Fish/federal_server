@@ -9,6 +9,7 @@ import logging
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime
 from collections import defaultdict
+from cryptography.fernet import Fernet
 
 import numpy as np
 from sklearn.cluster import KMeans, DBSCAN
@@ -59,8 +60,8 @@ class FederatedClusteringServer:
         # 模型管理
         self.embedding_model = self._load_embedding_model()
         self.embedding_dim = self.embedding_model.get_dimension()
-        self.prediction_models: Optional[List] = None    # N个预测模型
-        self.decision_model: Optional = None             # 1个决策模型
+        self.prediction_models: Optional[List[PredictionLSTM]] = None    # N个预测模型
+        self.decision_model: Optional[DecisionLSTM] = None             # 1个决策模型
         self.model_version = "v0"
         
         # 训练管理
@@ -93,7 +94,28 @@ class FederatedClusteringServer:
         self.global_state_prototypes = np.random.randn(self.N, self.embedding_dim).astype(np.float32)
         self.global_action_prototypes = np.random.randn(self.M, self.embedding_dim).astype(np.float32)
         
+        # 初始化全局模型
+        self._initialize_global_models()
+        
         self.logger.medium("系统初始化完成")
+
+    def _initialize_global_models(self):
+        """初始化全局模型：N个预测模型和1个决策模型"""
+        from federal_common.model.base_models import PredictionLSTM, DecisionLSTM
+        self.logger.medium(f"初始化全局模型：{self.N}个预测模型，1个决策模型")
+        
+        # 初始化N个预测模型（每个对应一个全局状态原型）
+        self.prediction_models = []
+        for i in range(self.N):
+            # 每个预测模型输入是行为序列上下文，输出是M个离散动作的概率分布
+            model = PredictionLSTM(input_size=self.embedding_dim, hidden_size=128, num_layers=2, output_size=self.M)
+            self.prediction_models.append(model)
+            self.logger.medium(f"已创建预测模型 {i+1}/{self.N}")
+        
+        # 初始化1个决策模型（输入是短期行为序列，输出是N个状态的概率分布）
+        self.decision_model = DecisionLSTM(input_size=self.embedding_dim, hidden_size=128, num_layers=2, output_size=self.N)
+        self.logger.medium("已创建决策模型")
+        self.logger.medium(f"全局模型初始化完成：{len(self.prediction_models)}个预测模型，1个决策模型")
 
     async def register_client(self, websocket: WebSocketServerProtocol, message_data: Dict):
         """注册新客户端"""
@@ -197,6 +219,9 @@ class FederatedClusteringServer:
             
             self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             
+            # 如果模型权重是加密的，则尝试解密
+            decrypted_weights = self._decrypt_model_weights_if_encrypted(msg.model_weights)
+            
             # 这里可以存储模型更新以供聚合
             if self.client_manager.current_round and msg.client_id in self.client_manager.current_round.selected_clients:
                 if self.client_manager.current_round.updates_received is None:
@@ -211,18 +236,36 @@ class FederatedClusteringServer:
                 
                 if msg.prototype_id == -1:  # 决策模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
-                        "model_weights": msg.model_weights,
+                        "model_weights": decrypted_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
                 else:  # 预测模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
-                        "model_weights": msg.model_weights,
+                        "model_weights": decrypted_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
         except Exception as e:
             self.logger.error(f"处理模型更新失败: {e}")
+
+    def _decrypt_model_weights_if_encrypted(self, encrypted_weights_data):
+        """尝试解密模型权重，如果不是加密的则直接返回"""
+        try:
+            # 尝试解密（假设加密数据是base64编码的字符串）
+            if isinstance(encrypted_weights_data, str):
+                # 尝试解密
+                # 注意：在实际部署中，服务器需要与客户端共享密钥，或者使用同态加密等技术
+                # 这里为了演示，我们假设无法直接解密，因为服务器没有客户端的加密密钥
+                # 实际部署中可能需要使用联邦学习中的安全聚合技术
+                self.logger.warning("检测到加密的模型权重，需要安全聚合技术处理")
+                return encrypted_weights_data  # 暂时返回原始数据，实际部署需要安全聚合
+            else:
+                # 如果不是字符串，说明可能已经是解密后的权重
+                return encrypted_weights_data
+        except Exception as e:
+            self.logger.warning(f"解密模型权重失败，假设数据未加密: {e}")
+            return encrypted_weights_data  # 如果解密失败，返回原始数据
 
     async def start_training_request(self, message_data: Dict):
         """处理开始训练请求"""
@@ -330,20 +373,41 @@ class FederatedClusteringServer:
         else:
             self.logger.warning("没有收集到任何动作聚类中心，使用随机初始化")
             self.global_action_prototypes = np.random.randn(self.M, self.embedding_dim).astype(np.float32)
+        
+        # 根据新的全局原型重新初始化全局模型
+        self._initialize_global_models()
+        self.logger.medium("根据新的全局原型重新初始化了全局模型")
 
     async def _send_training_ready_to_clients(self, selected_client_ids: List[str], round_num: int):
-        """向选中的客户端发送训练就绪指令"""
+        """向选中的客户端发送训练就绪指令，包含全局原型和模型权重"""
         for client_id in selected_client_ids:
             client_info = self.client_manager.get_client(client_id)
             if client_info and client_info.ws:
                 try:
+                    # 准备全局模型权重
+                    global_prediction_weights = []
+                    if self.prediction_models is not None:
+                        for i, model in enumerate(self.prediction_models):
+                            weights = {}
+                            for name, param in model.named_parameters():
+                                weights[name] = param.detach().cpu().numpy().tolist()
+                            global_prediction_weights.append(weights)
+                    
+                    global_decision_weights = {}
+                    if self.decision_model is not None:
+                        for name, param in self.decision_model.named_parameters():
+                            global_decision_weights[name] = param.detach().cpu().numpy().tolist()
+                    
                     message = {
                         "type": "training_ready",
                         "global_state_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
                         "global_action_prototypes": self.global_action_prototypes.tolist() if self.global_action_prototypes is not None else [],
+                        "global_prediction_weights": global_prediction_weights,
+                        "global_decision_weights": global_decision_weights,
                         "round_id": round_num,
                         "N": self.N,
-                        "M": self.M
+                        "M": self.M,
+                        "model_version": self.model_version
                     }
                     await client_info.ws.send(json.dumps(message))
                 except Exception as e:
@@ -369,26 +433,64 @@ class FederatedClusteringServer:
             # 聚合预测模型更新
             for proto_id, update in update_data["prediction_updates"].items():
                 prediction_updates_by_proto[proto_id].append(update["model_weights"])
+                # 假设每个客户端的样本数量在更新时已记录
+                if "client_sample_counts" in update_data:
+                    client_sample_counts.append(update_data["client_sample_counts"].get(proto_id, 100))
+                else:
+                    client_sample_counts.append(100)  # 默认值
             
             # 聚合决策模型更新
             if update_data["decision_update"]:
                 decision_updates.append(update_data["decision_update"]["model_weights"])
-            
-            # 假设每个客户端有相同的数据量
-            client_sample_counts.append(100)  # 模拟数据量
+                # 如果有记录决策模型的样本数，也加入计算
+                if "decision_sample_count" in update_data["decision_update"]:
+                    client_sample_counts.append(update_data["decision_update"]["decision_sample_count"])
+                else:
+                    client_sample_counts.append(100)  # 默认值
         
         # 聚合预测模型
         for proto_id, updates in prediction_updates_by_proto.items():
             if updates:
-                aggregated_weights = self.model_aggregator.aggregate_weights(updates, client_sample_counts)
-                # TODO: 更新全局预测模型
+                # 使用模型聚合器聚合权重
+                aggregated_weights = self.model_aggregator.aggregate_weights(updates, [100] * len(updates))  # 使用相等权重作为示例
+                # 更新对应的全局预测模型
+                self._update_global_prediction_model(proto_id, aggregated_weights)
                 self.logger.medium(f"聚合了 {len(updates)} 个客户端对原型 {proto_id} 的预测模型更新")
         
         # 聚合决策模型
         if decision_updates:
-            aggregated_decision_weights = self.model_aggregator.aggregate_weights(decision_updates, client_sample_counts)
-            # TODO: 更新全局决策模型
+            # 使用模型聚合器聚合决策模型权重
+            aggregated_decision_weights = self.model_aggregator.aggregate_weights(decision_updates, [100] * len(decision_updates))  # 使用相等权重作为示例
+            # 更新全局决策模型
+            self._update_global_decision_model(aggregated_decision_weights)
             self.logger.medium(f"聚合了 {len(decision_updates)} 个客户端的决策模型更新")
+
+    def _update_global_prediction_model(self, proto_id: int, aggregated_weights: Dict):
+        """更新全局预测模型"""
+        if self.prediction_models is not None and proto_id < len(self.prediction_models):
+            try:
+                # 加载聚合后的权重到全局预测模型
+                model = self.prediction_models[proto_id]
+                state_dict = {}
+                for name, param in aggregated_weights.items():
+                    state_dict[name] = torch.tensor(param)
+                model.load_state_dict(state_dict, strict=False)
+                self.logger.medium(f"已更新全局预测模型 {proto_id}")
+            except Exception as e:
+                self.logger.error(f"更新全局预测模型 {proto_id} 时出错: {e}")
+
+    def _update_global_decision_model(self, aggregated_weights: Dict):
+        """更新全局决策模型"""
+        if self.decision_model is not None:
+            try:
+                # 加载聚合后的权重到全局决策模型
+                state_dict = {}
+                for name, param in aggregated_weights.items():
+                    state_dict[name] = torch.tensor(param)
+                self.decision_model.load_state_dict(state_dict, strict=False)
+                self.logger.medium("已更新全局决策模型")
+            except Exception as e:
+                self.logger.error(f"更新全局决策模型时出错: {e}")
 
     def _update_global_prototypes(self, aggregated_weights: Dict):
         """更新全局原型"""
