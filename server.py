@@ -106,24 +106,25 @@ class FederatedClusteringServer:
                 embedding_version=message_data.get('embedding_version')
             )
             
-            # 添加客户端到管理器
+            # 添加客户端到管理器，但暂时标记为未完成注册
             client_info = self.client_manager.add_client(
                 msg.client_id, 
                 websocket, 
                 msg.data_fingerprint or ""
             )
             
-            self.logger.medium(f"客户端 {msg.client_id} 注册成功")
-            
-            # 发送确认消息
+            # 发送确认消息，表示已接收注册请求
             response = {
-                "type": "registration_confirmed",
+                "type": "registration_received",
                 "client_id": msg.client_id,
-                "status": "success"
+                "status": "pending",  # 等待原型数据
+                "message": "请发送本地原型数据以完成注册"
             }
             await websocket.send(json.dumps(response))
+            
+            self.logger.medium(f"客户端 {msg.client_id} 注册请求已接收，等待原型数据")
         except Exception as e:
-            self.logger.error(f"注册客户端失败: {e}")
+            self.logger.error(f"处理客户端注册请求失败: {e}")
             response = {
                 "type": "registration_confirmed",
                 "client_id": message_data.get("client_id", "unknown"),
@@ -133,7 +134,7 @@ class FederatedClusteringServer:
             await websocket.send(json.dumps(response))
 
     async def handle_client_prototypes(self, message_data: Dict):
-        """处理客户端原型数据"""
+        """处理客户端原型数据，完成注册"""
         try:
             # 直接从字典创建ClientPrototypesMessage对象
             msg = ClientPrototypesMessage(
@@ -155,9 +156,32 @@ class FederatedClusteringServer:
             if msg.action_prototypes:
                 client_info.action_centers = np.array(msg.action_prototypes)
             
-            self.logger.medium(f"接收到客户端 {msg.client_id} 的状态和动作原型数据")
+            # 发送注册完成确认
+            response = {
+                "type": "registration_confirmed",
+                "client_id": msg.client_id,
+                "status": "success",
+                "message": "客户端注册成功"
+            }
+            if client_info.ws:
+                await client_info.ws.send(json.dumps(response))
+            
+            self.logger.medium(f"客户端 {msg.client_id} 注册完成，已提交状态和动作原型数据")
         except Exception as e:
             self.logger.error(f"处理客户端原型数据失败: {e}")
+            response = {
+                "type": "registration_confirmed",
+                "client_id": message_data.get("client_id", "unknown"),
+                "status": "failed",
+                "error": str(e)
+            }
+            # 尝试发送给客户端
+            client_info = self.client_manager.get_client(message_data.get("client_id", "unknown"))
+            if client_info and client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(response))
+                except Exception:
+                    pass
 
     async def handle_model_update(self, message_data: Dict):
         """处理模型更新"""
