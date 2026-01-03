@@ -529,8 +529,8 @@ class FederatedClusteringServer:
         # 启动心跳监控
         self.client_manager.start_heartbeat_monitoring()
         
-        # 启动WebSocket服务器
-        async with serve(self.handle_client_connection, self.host, self.port) as server:
+        # 启动WebSocket服务器，设置最大消息大小以处理模型权重传输
+        async with serve(self.handle_client_connection, self.host, self.port, max_size=100 * 1024 * 1024) as server:  # 100MB
             self.logger.medium(f"WebSocket服务器已启动，监听 {self.host}:{self.port}")
             
             # 等待服务器
