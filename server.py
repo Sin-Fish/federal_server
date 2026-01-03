@@ -9,7 +9,6 @@ import logging
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime
 from collections import defaultdict
-from cryptography.fernet import Fernet
 
 import numpy as np
 from sklearn.cluster import KMeans, DBSCAN
@@ -108,12 +107,12 @@ class FederatedClusteringServer:
         self.prediction_models = []
         for i in range(self.N):
             # 每个预测模型输入是行为序列上下文，输出是M个离散动作的概率分布
-            model = PredictionLSTM(input_size=self.embedding_dim, hidden_size=128, num_layers=2, output_size=self.M)
+            model = PredictionLSTM(input_dim=self.embedding_dim, output_dim=self.M, hidden_dim=128, num_layers=2)
             self.prediction_models.append(model)
             self.logger.medium(f"已创建预测模型 {i+1}/{self.N}")
         
         # 初始化1个决策模型（输入是短期行为序列，输出是N个状态的概率分布）
-        self.decision_model = DecisionLSTM(input_size=self.embedding_dim, hidden_size=128, num_layers=2, output_size=self.N)
+        self.decision_model = DecisionLSTM(input_dim=self.embedding_dim, output_dim=self.N, hidden_dim=128, num_layers=2)
         self.logger.medium("已创建决策模型")
         self.logger.medium(f"全局模型初始化完成：{len(self.prediction_models)}个预测模型，1个决策模型")
 
@@ -219,9 +218,6 @@ class FederatedClusteringServer:
             
             self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             
-            # 如果模型权重是加密的，则尝试解密
-            decrypted_weights = self._decrypt_model_weights_if_encrypted(msg.model_weights)
-            
             # 这里可以存储模型更新以供聚合
             if self.client_manager.current_round and msg.client_id in self.client_manager.current_round.selected_clients:
                 if self.client_manager.current_round.updates_received is None:
@@ -236,36 +232,18 @@ class FederatedClusteringServer:
                 
                 if msg.prototype_id == -1:  # 决策模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
-                        "model_weights": decrypted_weights,
+                        "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
                 else:  # 预测模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
-                        "model_weights": decrypted_weights,
+                        "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
         except Exception as e:
             self.logger.error(f"处理模型更新失败: {e}")
-
-    def _decrypt_model_weights_if_encrypted(self, encrypted_weights_data):
-        """尝试解密模型权重，如果不是加密的则直接返回"""
-        try:
-            # 尝试解密（假设加密数据是base64编码的字符串）
-            if isinstance(encrypted_weights_data, str):
-                # 尝试解密
-                # 注意：在实际部署中，服务器需要与客户端共享密钥，或者使用同态加密等技术
-                # 这里为了演示，我们假设无法直接解密，因为服务器没有客户端的加密密钥
-                # 实际部署中可能需要使用联邦学习中的安全聚合技术
-                self.logger.warning("检测到加密的模型权重，需要安全聚合技术处理")
-                return encrypted_weights_data  # 暂时返回原始数据，实际部署需要安全聚合
-            else:
-                # 如果不是字符串，说明可能已经是解密后的权重
-                return encrypted_weights_data
-        except Exception as e:
-            self.logger.warning(f"解密模型权重失败，假设数据未加密: {e}")
-            return encrypted_weights_data  # 如果解密失败，返回原始数据
 
     async def start_training_request(self, message_data: Dict):
         """处理开始训练请求"""
