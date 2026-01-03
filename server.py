@@ -383,9 +383,22 @@ class FederatedClusteringServer:
                         "global_prediction_weights": global_prediction_weights,
                         "global_decision_weights": global_decision_weights,
                         "round_id": round_num,
-                        "N": self.N,
-                        "M": self.M,
-                        "model_version": self.model_version
+                        "N": self.N,  # 状态原型数
+                        "M": self.M,  # 动作原型数
+                        "model_version": self.model_version,
+                        # 添加模型结构参数
+                        "prediction_model_params": {
+                            "input_dim": self.embedding_dim,
+                            "output_dim": self.M,
+                            "hidden_dim": 128,
+                            "num_layers": 2
+                        },
+                        "decision_model_params": {
+                            "input_dim": self.embedding_dim,
+                            "output_dim": self.N,
+                            "hidden_dim": 128,
+                            "num_layers": 2
+                        }
                     }
                     await client_info.ws.send(json.dumps(message))
                 except Exception as e:
