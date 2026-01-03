@@ -26,9 +26,9 @@ from federal_server.federal_common.protocol import (
     ClientPrototypesMessage, 
     ModelUpdateMessage
 )
-from federal_server.config.config import Config
-from federal_server.client_manager.client_manager import ClientManager, ClientInfo, TrainingRound
-from federal_server.model_aggregator.model_aggregator import ModelAggregator, AggregationResult
+from federal_server.config import Config
+from federal_server.client_manager import ClientManager, ClientInfo, TrainingRound
+from federal_server.model_aggregator import ModelAggregator, AggregationResult
 from federal_server.federal_common.util.logger import get_logger
 from federal_server.federal_common.model.base_models import PredictionLSTM, DecisionLSTM
 
@@ -73,9 +73,7 @@ class FederatedClusteringServer:
         # 初始化
         self._initialize_system()
         
-        # 创建调度器用于联邦训练任务
-        self.scheduler = AsyncScheduler(logger=self.logger)
-
+        
     def _load_embedding_model(self):
         """加载嵌入模型"""
         # 这里应该加载实际的嵌入模型
@@ -138,10 +136,13 @@ class FederatedClusteringServer:
                 return
             
             # 更新客户端原型数据
-            if msg.prototypes:
-                client_info.state_centers = np.array(msg.prototypes)
+            if msg.state_prototypes:
+                client_info.state_centers = np.array(msg.state_prototypes)
             
-            self.logger.medium(f"接收到客户端 {msg.client_id} 的原型数据")
+            if msg.action_prototypes:
+                client_info.action_centers = np.array(msg.action_prototypes)
+            
+            self.logger.medium(f"接收到客户端 {msg.client_id} 的状态和动作原型数据")
         except Exception as e:
             self.logger.error(f"处理客户端原型数据失败: {e}")
 
@@ -157,70 +158,131 @@ class FederatedClusteringServer:
                 if self.client_manager.current_round.updates_received is None:
                     self.client_manager.current_round.updates_received = {}
                 
-                self.client_manager.current_round.updates_received[msg.client_id] = {
-                    "model_weights": msg.model_weights,
-                    "accuracy": msg.accuracy,
-                    "loss": msg.loss,
-                    "prototype_id": msg.prototype_id
-                }
+                if msg.client_id not in self.client_manager.current_round.updates_received:
+                    self.client_manager.current_round.updates_received[msg.client_id] = {
+                        "prediction_updates": {},
+                        "decision_update": None,
+                        "client_sample_counts": {}
+                    }
+                
+                if msg.prototype_id == -1:  # 决策模型更新
+                    self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
+                        "model_weights": msg.model_weights,
+                        "accuracy": msg.accuracy,
+                        "loss": msg.loss
+                    }
+                else:  # 预测模型更新
+                    self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
+                        "model_weights": msg.model_weights,
+                        "accuracy": msg.accuracy,
+                        "loss": msg.loss
+                    }
         except Exception as e:
             self.logger.error(f"处理模型更新失败: {e}")
 
     async def start_federated_training(self):
         """开始联邦训练"""
         self.logger.medium("开始联邦训练过程")
+        
+        # 首先执行联邦双聚类以生成全局原型
+        await self._perform_federated_clustering()
+        
         for round_num in range(self.max_rounds):
-            # 将每一轮训练作为独立任务提交给调度器
-            self.scheduler.add_job(
-                self._run_training_round,
-                args=[round_num],
-                delay=round_num * 60  # 每轮间隔60秒，可根据需要调整
+            self.logger.medium(f"开始第 {round_num + 1} 轮联邦训练")
+            
+            # 选择参与训练的客户端
+            qualified_clients = self.client_manager.get_qualified_clients()
+            if not qualified_clients:
+                self.logger.warning("没有符合条件的客户端参与训练")
+                break
+            
+            selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
+            
+            # 创建训练轮次
+            training_round = TrainingRound(
+                round_id=round_num,
+                selected_clients=selected_client_ids,
+                model_version=self.model_version,
+                start_time=datetime.now()
             )
-        # 启动调度器并等待所有任务完成
-        await self.scheduler.start()
+            self.client_manager.current_round = training_round
+            
+            # 发送全局原型和模型给选中的客户端
+            await self._send_training_ready_to_clients(selected_client_ids, round_num)
+            
+            # 等待收集足够的更新
+            await self._wait_for_model_updates()
+            
+            # 聚合模型更新
+            await self._aggregate_model_updates()
+            
+            self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
+        
+        self.logger.medium("联邦训练过程完成")
 
-    async def _run_training_round(self, round_num: int):
-        """执行单轮联邦训练"""
-        self.logger.medium(f"开始第 {round_num + 1} 轮联邦训练")
+    async def _perform_federated_clustering(self):
+        """执行联邦双聚类，生成全局原型"""
+        self.logger.medium("执行联邦双聚类...")
         
-        # 选择参与训练的客户端
-        qualified_clients = self.client_manager.get_qualified_clients()
-        if not qualified_clients:
-            self.logger.warning("没有符合条件的客户端参与训练")
-            return
+        # 收集并处理状态聚类中心
+        state_centers_list = [
+            client_info.state_centers 
+            for client_info in self.client_manager.clients.values() 
+            if (client_info.state_centers is not None and len(client_info.state_centers) > 0)
+        ]
         
-        selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
+        if state_centers_list:
+            combined_state_centers = np.vstack(state_centers_list)
+            n_clusters = min(self.N, len(combined_state_centers))
+            if n_clusters > 0:
+                kmeans_states = KMeans(n_clusters=n_clusters, random_state=42)
+                kmeans_states.fit(combined_state_centers)
+                self.global_state_prototypes = kmeans_states.cluster_centers_.astype(np.float32)
+                self.N = len(self.global_state_prototypes)
+                self.logger.medium(f"生成了 {self.N} 个全局状态原型")
         
-        # 创建训练轮次
-        training_round = TrainingRound(
-            round_id=round_num,
-            selected_clients=selected_client_ids,
-            model_version=self.model_version,
-            start_time=datetime.now()
-        )
-        self.client_manager.current_round = training_round
+        # 收集并处理动作聚类中心
+        action_centers_list = [
+            client_info.action_centers 
+            for client_info in self.client_manager.clients.values() 
+            if (client_info.action_centers is not None and len(client_info.action_centers) > 0)
+        ]
         
-        # 发送全局原型给选中的客户端
+        if action_centers_list:
+            combined_action_centers = np.vstack(action_centers_list)
+            m_clusters = min(self.M, len(combined_action_centers))
+            if m_clusters > 0:
+                kmeans_actions = KMeans(n_clusters=m_clusters, random_state=42)
+                kmeans_actions.fit(combined_action_centers)
+                self.global_action_prototypes = kmeans_actions.cluster_centers_.astype(np.float32)
+                self.M = len(self.global_action_prototypes)
+                self.logger.medium(f"生成了 {self.M} 个全局动作原型")
+        else:
+            self.logger.warning("没有收集到任何动作聚类中心，使用随机初始化")
+            self.global_action_prototypes = np.random.randn(self.M, self.embedding_dim).astype(np.float32)
+
+    async def _send_training_ready_to_clients(self, selected_client_ids: List[str], round_num: int):
+        """向选中的客户端发送训练就绪指令"""
         for client_id in selected_client_ids:
             client_info = self.client_manager.get_client(client_id)
             if client_info and client_info.ws:
                 try:
                     message = {
-                        "type": "request_model_update",
-                        "global_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
-                        "round_id": round_num
+                        "type": "training_ready",
+                        "global_state_prototypes": self.global_state_prototypes.tolist() if self.global_state_prototypes is not None else [],
+                        "global_action_prototypes": self.global_action_prototypes.tolist() if self.global_action_prototypes is not None else [],
+                        "round_id": round_num,
+                        "N": self.N,
+                        "M": self.M
                     }
                     await client_info.ws.send(json.dumps(message))
                 except Exception as e:
                     self.logger.error(f"发送消息给客户端 {client_id} 失败: {e}")
-        
-        # 等待收集足够的更新
-        await asyncio.sleep(30)  # 等待30秒
-        
-        # 聚合模型更新
-        await self._aggregate_model_updates()
-        
-        self.logger.medium(f"第 {round_num + 1} 轮联邦训练完成")
+
+    async def _wait_for_model_updates(self):
+        """等待模型更新"""
+        # 等待一定时间收集更新
+        await asyncio.sleep(60)  # 等待60秒
 
     async def _aggregate_model_updates(self):
         """聚合模型更新"""
@@ -228,34 +290,35 @@ class FederatedClusteringServer:
             self.logger.warning("没有收到模型更新进行聚合")
             return
         
-        # 提取所有客户端的权重和指标
-        all_weights = []
-        all_sample_counts = []
-        all_metrics = []
+        # 提取所有客户端的预测模型更新
+        prediction_updates_by_proto = defaultdict(list)
+        decision_updates = []
+        client_sample_counts = []
         
         for client_id, update_data in self.client_manager.current_round.updates_received.items():
-            if update_data["model_weights"]:
-                all_weights.append(update_data["model_weights"])
-                # 假设每个客户端有相同的数据量
-                all_sample_counts.append(100)  # 模拟数据量
-                all_metrics.append({
-                    "accuracy": update_data["accuracy"],
-                    "loss": update_data["loss"]
-                })
+            # 聚合预测模型更新
+            for proto_id, update in update_data["prediction_updates"].items():
+                prediction_updates_by_proto[proto_id].append(update["model_weights"])
+            
+            # 聚合决策模型更新
+            if update_data["decision_update"]:
+                decision_updates.append(update_data["decision_update"]["model_weights"])
+            
+            # 假设每个客户端有相同的数据量
+            client_sample_counts.append(100)  # 模拟数据量
         
-        if all_weights:
-            # 聚合权重
-            aggregated_weights = self.model_aggregator.aggregate_weights(all_weights, all_sample_counts)
-            
-            # 聚合指标
-            aggregated_metrics = self.model_aggregator.aggregate_metrics(all_metrics, all_sample_counts)
-            
-            self.logger.medium(f"聚合了 {len(all_weights)} 个客户端的更新，指标: {aggregated_metrics}")
-            
-            # 更新全局原型
-            self._update_global_prototypes(aggregated_weights)
-        else:
-            self.logger.warning("没有有效的模型更新用于聚合")
+        # 聚合预测模型
+        for proto_id, updates in prediction_updates_by_proto.items():
+            if updates:
+                aggregated_weights = self.model_aggregator.aggregate_weights(updates, client_sample_counts)
+                # TODO: 更新全局预测模型
+                self.logger.medium(f"聚合了 {len(updates)} 个客户端对原型 {proto_id} 的预测模型更新")
+        
+        # 聚合决策模型
+        if decision_updates:
+            aggregated_decision_weights = self.model_aggregator.aggregate_weights(decision_updates, client_sample_counts)
+            # TODO: 更新全局决策模型
+            self.logger.medium(f"聚合了 {len(decision_updates)} 个客户端的决策模型更新")
 
     def _update_global_prototypes(self, aggregated_weights: Dict):
         """更新全局原型"""
