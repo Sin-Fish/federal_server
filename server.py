@@ -631,10 +631,32 @@ class FederatedClusteringServer:
             await asyncio.sleep(wait_interval)
             elapsed_time += wait_interval
         
-        # 超时处理，记录哪些客户端没有响应
+        # 超时后，给断开连接的客户端一个额外的宽限期来重新连接并发送更新
         unresponsive_clients = set(selected_client_ids) - updated_clients
         if unresponsive_clients:
             self.logger.warning(f"等待超时，以下客户端未上传模型更新: {unresponsive_clients}")
+            
+            # 给额外的10秒宽限期，以接收可能重连的客户端的模型更新
+            self.logger.info("提供额外10秒宽限期以接收重连客户端的模型更新...")
+            extra_wait_time = 10
+            extra_elapsed = 0
+            while extra_elapsed < extra_wait_time:
+                for client_id in unresponsive_clients.copy():  # 使用副本以防止在迭代时修改集合
+                    if client_id in self.client_manager.current_round.updates_received:
+                        updated_clients.add(client_id)
+                        unresponsive_clients.remove(client_id)
+                        self.logger.info(f"客户端 {client_id} 在宽限期内上传了模型更新")
+                
+                if not unresponsive_clients:
+                    self.logger.info("所有客户端都在宽限期内上传了模型更新")
+                    return
+                
+                await asyncio.sleep(1)
+                extra_elapsed += 1
+        
+        # 最终检查，确保即使客户端不在当前轮次中也接受其更新
+        if unresponsive_clients:
+            self.logger.warning(f"宽限期后仍有以下客户端未上传模型更新: {unresponsive_clients}")
             # 仍然重置这些客户端的状态，以便它们可以参与后续训练
             for client_id in unresponsive_clients:
                 client_info = self.client_manager.get_client(client_id)
