@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime
 from collections import defaultdict
 from pathlib import Path
+import argparse
 
 import numpy as np
 from sklearn.cluster import KMeans, DBSCAN
@@ -824,7 +825,12 @@ class FederatedClusteringServer:
 
 # 主程序入口
 if __name__ == "__main__":
-    server = FederatedClusteringServer()
+    parser = argparse.ArgumentParser(description="联邦学习服务器")
+    parser.add_argument("--host", type=str, default=Config.SERVER_HOST, help="服务器监听地址")
+    parser.add_argument("--port", type=int, default=Config.SERVER_PORT, help="服务器监听端口")
+    args = parser.parse_args()
+    
+    server = FederatedClusteringServer(host=args.host, port=args.port)
     
     try:
         asyncio.run(server.run())
