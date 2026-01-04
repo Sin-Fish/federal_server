@@ -32,25 +32,20 @@ from federal_common.protocol import (
 from config.config import Config
 from client_manager.client_manager import ClientManager, ClientInfo, TrainingRound
 from model_aggregator.model_aggregator import ModelAggregator, AggregationResult
-from federal_common.util.logger import get_logger
+from federal_common.util.logger import get_logger, LoggerManager
 from federal_common.model.base_models import PredictionLSTM, DecisionLSTM
 
 
 class FederatedClusteringServer:
-    def __init__(self, host: str = Config.SERVER_HOST, port: int = Config.SERVER_PORT):
+    def __init__(self, host="0.0.0.0", port=8765):
         self.host = host
         self.port = port
         
         # 初始化日志
         self.logger = get_logger("FedClusterServer")
         
-        # 客户端管理器
-        self.client_manager = ClientManager(
-            heartbeat_interval=Config.WS_HEARTBEAT_INTERVAL,
-            client_timeout=Config.WS_TIMEOUT,
-            logger=self.logger
-        )
-        
+        # 客户端管理
+        self.clients: Dict[str, ClientInfo] = {}
         self.browser_keywords = ["chrome", "firefox", "edge", "safari", "opera"]
         
         # 聚类参数
@@ -63,14 +58,25 @@ class FederatedClusteringServer:
         self.embedding_model = self._load_embedding_model()
         self.embedding_dim = self.embedding_model.get_dimension()
         self.prediction_models: Optional[List[PredictionLSTM]] = None    # N个预测模型
-        self.decision_model: Optional[DecisionLSTM] = None             # 1个决策模型
+        self.decision_model: Optional[DecisionLSTM] = None               # 1个决策模型
         self.model_version = "v0"
         
         # 训练管理
+        self.training_rounds: List[TrainingRound] = []
+        self.current_round: Optional[TrainingRound] = None
+        self.is_training = False
         self.max_rounds = 10
         
-        # 模型聚合器
-        self.model_aggregator = ModelAggregator(self.logger)
+        # 心跳检测
+        self.heartbeat_interval = 30  # 秒
+        self.client_timeout = 300      # 秒 (5分钟)
+        
+        # 初始化客户端管理器，设置更长的超时时间
+        self.client_manager = ClientManager(
+            heartbeat_interval=self.heartbeat_interval,
+            client_timeout=self.client_timeout,
+            logger=self.logger
+        )
         
         # 初始化
         self._initialize_system()
@@ -84,7 +90,7 @@ class FederatedClusteringServer:
         # 这里应该加载实际的嵌入模型
         # 临时使用随机生成的模型
         class EmbeddingModel:
-            def get_dimension(self): return Config.EMBEDDING_DIM
+            def get_dimension(self): return 384  # 使用固定的维度值
         
         model = EmbeddingModel()
         self.logger.medium(f"嵌入模型加载完成，维度: {model.get_dimension()}")
@@ -209,8 +215,29 @@ class FederatedClusteringServer:
 
     async def handle_model_update(self, message_data: Dict):
         """处理模型更新"""
-        self.logger.deep(f"开始处理模型更新消息: {message_data.get('client_id', 'unknown')} - 原型ID: {message_data.get('prototype_id', 'unknown')}")
+        client_id = message_data.get('client_id', 'unknown')
+        prototype_id = message_data.get('prototype_id', 'unknown')
+        
+        self.logger.deep(f"开始处理模型更新消息: 客户端={client_id}, 原型ID={prototype_id}")
+        
         try:
+            # 获取客户端信息用于连接状态检查
+            client_info = self.client_manager.get_client(client_id)
+            if not client_info:
+                self.logger.warning(f"无法找到客户端信息: {client_id}")
+                return
+                
+            # 检查客户端连接状态
+            if not client_info.ws:
+                self.logger.warning(f"客户端 {client_id} 的WebSocket连接已断开，无法处理模型更新")
+                return
+                
+            # 验证消息数据完整性
+            required_fields = ['client_id', 'prototype_id', 'model_weights']
+            missing_fields = [field for field in required_fields if field not in message_data]
+            if missing_fields:
+                raise ValueError(f"模型更新消息缺少必要字段: {missing_fields}")
+            
             # 直接从字典创建ModelUpdateMessage对象
             msg = ModelUpdateMessage(
                 client_id=message_data.get('client_id'),
@@ -220,89 +247,196 @@ class FederatedClusteringServer:
                 loss=message_data.get('loss')
             )
             
+            # 记录接收到的更新信息
             self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             self.logger.deep(f"模型更新详情 - 准确率: {msg.accuracy}, 损失: {msg.loss}")
+            
+            # 验证模型权重数据
+            if not msg.model_weights or not isinstance(msg.model_weights, dict):
+                raise ValueError(f"客户端 {msg.client_id} 提供的模型权重无效")
             
             # 更新客户端状态为已完成
             self.client_manager.update_client_status(msg.client_id, "completed")
             
-            # 这里可以存储模型更新以供聚合
-            if self.client_manager.current_round and msg.client_id in self.client_manager.current_round.selected_clients:
-                if self.client_manager.current_round.updates_received is None:
-                    self.client_manager.current_round.updates_received = {}
+            # 获取客户端信息用于后续处理
+            client_info = self.client_manager.get_client(msg.client_id)
+            if not client_info:
+                self.logger.warning(f"无法找到客户端 {msg.client_id} 的信息")
+                return
+            
+            # 处理模型更新存储
+            current_round = self.client_manager.current_round
+            
+            # 检查是否在当前训练轮次中
+            if current_round and msg.client_id in current_round.selected_clients:
+                self.logger.info(f"客户端 {msg.client_id} 属于当前训练轮次 {current_round.round_id}")
                 
-                # 如果是第一个模型更新，初始化客户端的更新记录
-                if msg.client_id not in self.client_manager.current_round.updates_received:
+                # 初始化更新接收字典
+                if current_round.updates_received is None:
+                    current_round.updates_received = {}
+                    self.logger.deep("初始化当前轮次的更新接收字典")
+                
+                # 初始化该客户端的更新记录
+                if msg.client_id not in current_round.updates_received:
                     self.logger.deep(f"为客户端 {msg.client_id} 初始化更新记录")
-                    self.client_manager.current_round.updates_received[msg.client_id] = {
+                    current_round.updates_received[msg.client_id] = {
                         "prediction_updates": {},
                         "decision_update": None,
                         "client_sample_counts": {}
                     }
                 
-                # 根据原型ID存储更新
+                # 存储模型更新
+                update_record = current_round.updates_received[msg.client_id]
+                
                 if msg.prototype_id == -1:  # 决策模型更新
-                    self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
+                    # 验证决策模型更新
+                    if not msg.model_weights:
+                        self.logger.warning(f"客户端 {msg.client_id} 的决策模型更新缺少权重数据")
+                        return
+                    
+                    update_record["decision_update"] = {
                         "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
-                        "loss": msg.loss
+                        "loss": msg.loss,
+                        "timestamp": datetime.now().isoformat()
                     }
+                    
                     self.logger.info(f"客户端 {msg.client_id} 的决策模型更新已记录")
-                    self.logger.deep(f"决策模型更新已记录，权重键数量: {len(msg.model_weights) if msg.model_weights else 0}")
+                    self.logger.deep(f"决策模型更新已记录，权重键数量: {len(msg.model_weights)}, "
+                                   f"准确率: {msg.accuracy:.4f}, 损失: {msg.loss:.4f}")
                 else:  # 预测模型更新
-                    self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
+                    # 验证预测模型更新
+                    if not msg.model_weights:
+                        self.logger.warning(f"客户端 {msg.client_id} 的预测模型 {msg.prototype_id} 缺少权重数据")
+                        return
+                    
+                    # 确保原型ID在有效范围内
+                    if msg.prototype_id < 0 or (self.prediction_models and msg.prototype_id >= len(self.prediction_models)):
+                        self.logger.warning(f"客户端 {msg.client_id} 的预测模型原型ID {msg.prototype_id} 超出范围")
+                        return
+                    
+                    update_record["prediction_updates"][msg.prototype_id] = {
                         "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
-                        "loss": msg.loss
+                        "loss": msg.loss,
+                        "timestamp": datetime.now().isoformat()
                     }
+                    
                     self.logger.info(f"客户端 {msg.client_id} 的预测模型 {msg.prototype_id} 更新已记录")
-                    self.logger.deep(f"预测模型 {msg.prototype_id} 更新已记录，权重键数量: {len(msg.model_weights) if msg.model_weights else 0}")
+                    self.logger.deep(f"预测模型 {msg.prototype_id} 更新已记录，权重键数量: {len(msg.model_weights)}, "
+                                   f"准确率: {msg.accuracy:.4f}, 损失: {msg.loss:.4f}")
             else:
+                # 处理不在当前轮次中的客户端更新
                 self.logger.warning(f"客户端 {msg.client_id} 不在当前训练轮次中或当前轮次不存在")
-                # 根据规范，即使客户端不在当前轮次中也应接受其更新
+                
+                # 检查客户端是否已注册
                 if msg.client_id not in self.client_manager.clients:
-                    self.logger.warning(f"客户端 {msg.client_id} 未注册")
-                else:
-                    # 为不在当前轮次中的客户端创建更新记录
-                    if self.client_manager.current_round is None:
-                        self.client_manager.current_round = TrainingRound(
-                            round_id=0,
-                            selected_clients=[msg.client_id],
-                            model_version=self.model_version,
-                            start_time=datetime.now()
-                        )
+                    self.logger.error(f"客户端 {msg.client_id} 未注册，拒绝模型更新")
+                    return
+                
+                # 创建或使用现有训练轮次
+                if current_round is None:
+                    self.logger.info(f"创建新的训练轮次来处理客户端 {msg.client_id} 的更新")
+                    self.client_manager.current_round = TrainingRound(
+                        round_id=0,
+                        selected_clients=[msg.client_id],
+                        model_version=self.model_version,
+                        start_time=datetime.now()
+                    )
+                    current_round = self.client_manager.current_round
+                
+                # 初始化更新接收字典
+                if current_round.updates_received is None:
+                    current_round.updates_received = {}
+                    self.logger.deep("初始化新轮次的更新接收字典")
+                
+                # 初始化该客户端的更新记录
+                if msg.client_id not in current_round.updates_received:
+                    self.logger.deep(f"为不在当前轮次中的客户端 {msg.client_id} 初始化更新记录")
+                    current_round.updates_received[msg.client_id] = {
+                        "prediction_updates": {},
+                        "decision_update": None,
+                        "client_sample_counts": {}
+                    }
+                
+                # 存储更新
+                update_record = current_round.updates_received[msg.client_id]
+                
+                if msg.prototype_id == -1:  # 决策模型更新
+                    update_record["decision_update"] = {
+                        "model_weights": msg.model_weights,
+                        "accuracy": msg.accuracy,
+                        "loss": msg.loss,
+                        "timestamp": datetime.now().isoformat()
+                    }
+                    self.logger.info(f"不在当前轮次中的客户端 {msg.client_id} 的决策模型更新已记录")
+                else:  # 预测模型更新
+                    update_record["prediction_updates"][msg.prototype_id] = {
+                        "model_weights": msg.model_weights,
+                        "accuracy": msg.accuracy,
+                        "loss": msg.loss,
+                        "timestamp": datetime.now().isoformat()
+                    }
+                    self.logger.info(f"不在当前轮次中的客户端 {msg.client_id} 的预测模型 {msg.prototype_id} 更新已记录")
+            
+            # 记录客户端统计信息
+            if client_info.sample_count:
+                self.logger.shallow(f"客户端 {msg.client_id} 数据样本数: {client_info.sample_count}")
+            
+        except KeyError as e:
+            self.logger.error(f"模型更新消息缺少关键字段: {e}")
+            error_response = {
+                "type": "error",
+                "client_id": client_id,
+                "error": f"缺少必要字段: {str(e)}",
+                "timestamp": datetime.now().isoformat()
+            }
+            # 尝试发送错误响应给客户端
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(error_response))
+                except Exception as send_error:
+                    self.logger.error(f"发送错误响应失败: {send_error}")
                     
-                    if self.client_manager.current_round.updates_received is None:
-                        self.client_manager.current_round.updates_received = {}
+        except ValueError as e:
+            self.logger.error(f"模型更新数据验证失败: {e}")
+            error_response = {
+                "type": "error",
+                "client_id": client_id,
+                "error": f"数据验证失败: {str(e)}",
+                "timestamp": datetime.now().isoformat()
+            }
+            # 尝试发送错误响应给客户端
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(error_response))
+                except Exception as send_error:
+                    self.logger.error(f"发送错误响应失败: {send_error}")
                     
-                    if msg.client_id not in self.client_manager.current_round.updates_received:
-                        self.logger.deep(f"为不在当前轮次中的客户端 {msg.client_id} 初始化更新记录")
-                        self.client_manager.current_round.updates_received[msg.client_id] = {
-                            "prediction_updates": {},
-                            "decision_update": None,
-                            "client_sample_counts": {}
-                        }
-                    
-                    if msg.prototype_id == -1:  # 决策模型更新
-                        self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
-                            "model_weights": msg.model_weights,
-                            "accuracy": msg.accuracy,
-                            "loss": msg.loss
-                        }
-                        self.logger.info(f"不在当前轮次中的客户端 {msg.client_id} 的决策模型更新已记录")
-                    else:  # 预测模型更新
-                        self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
-                            "model_weights": msg.model_weights,
-                            "accuracy": msg.accuracy,
-                            "loss": msg.loss
-                        }
-                        self.logger.info(f"不在当前轮次中的客户端 {msg.client_id} 的预测模型 {msg.prototype_id} 更新已记录")
         except Exception as e:
-            self.logger.error(f"处理模型更新失败: {e}")
+            self.logger.error(f"处理模型更新时发生未预期的错误: {e}")
             import traceback
-            traceback.print_exc()
+            self.logger.error(f"完整堆栈跟踪:\n{traceback.format_exc()}")
+            
+            # 发送通用错误响应
+            error_response = {
+                "type": "error",
+                "client_id": client_id,
+                "error": "服务器内部错误",
+                "timestamp": datetime.now().isoformat()
+            }
+            # 尝试发送错误响应给客户端
+            client_info = self.client_manager.get_client(client_id)
+            if client_info and client_info.ws:
+                try:
+                    await client_info.ws.send(json.dumps(error_response))
+                except Exception as send_error:
+                    self.logger.error(f"发送错误响应失败: {send_error}")
+                    
         finally:
-            self.logger.deep(f"完成处理模型更新消息")
+            self.logger.deep(f"完成处理模型更新消息: 客户端={client_id}, 原型ID={prototype_id}")
 
     async def start_training_request(self, message_data: Dict):
         """处理开始训练请求"""
@@ -636,9 +770,9 @@ class FederatedClusteringServer:
         if unresponsive_clients:
             self.logger.warning(f"等待超时，以下客户端未上传模型更新: {unresponsive_clients}")
             
-            # 给额外的10秒宽限期，以接收可能重连的客户端的模型更新
-            self.logger.info("提供额外10秒宽限期以接收重连客户端的模型更新...")
-            extra_wait_time = 10
+            # 给额外的15秒宽限期，以接收可能重连的客户端的模型更新
+            self.logger.info("提供额外15秒宽限期以接收重连客户端的模型更新...")
+            extra_wait_time = 15
             extra_elapsed = 0
             while extra_elapsed < extra_wait_time:
                 for client_id in unresponsive_clients.copy():  # 使用副本以防止在迭代时修改集合
@@ -870,8 +1004,8 @@ class FederatedClusteringServer:
             self.logger.medium("客户端连接正常关闭")
             self.logger.deep(f"客户端 {client_address} 连接正常关闭")
         except Exception as e:
-            self.logger.error(f"处理客户端连接时出错: {e}")
-            self.logger.deep(f"客户端 {client_address} 连接异常，错误详情: {e}")
+            self.logger.error(f"处理客户端连接时出错: {type(e).__name__} - {e}")
+            self.logger.deep(f"客户端 {client_address} 连接异常，错误详情: {type(e).__name__} - {e}")
         finally:
             # 连接断开时清理
             self.logger.deep(f"客户端 {client_address} 连接断开，执行清理操作")
