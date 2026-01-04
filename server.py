@@ -218,7 +218,7 @@ class FederatedClusteringServer:
                 loss=message_data.get('loss')
             )
             
-            self.logger.medium(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
+            self.logger.info(f"接收到客户端 {msg.client_id} 的模型更新，原型ID: {msg.prototype_id}")
             
             # 更新客户端状态为已完成
             self.client_manager.update_client_status(msg.client_id, "completed")
@@ -228,6 +228,7 @@ class FederatedClusteringServer:
                 if self.client_manager.current_round.updates_received is None:
                     self.client_manager.current_round.updates_received = {}
                 
+                # 如果是第一个模型更新，初始化客户端的更新记录
                 if msg.client_id not in self.client_manager.current_round.updates_received:
                     self.client_manager.current_round.updates_received[msg.client_id] = {
                         "prediction_updates": {},
@@ -235,20 +236,27 @@ class FederatedClusteringServer:
                         "client_sample_counts": {}
                     }
                 
+                # 根据原型ID存储更新
                 if msg.prototype_id == -1:  # 决策模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["decision_update"] = {
                         "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
+                    self.logger.info(f"客户端 {msg.client_id} 的决策模型更新已记录")
                 else:  # 预测模型更新
                     self.client_manager.current_round.updates_received[msg.client_id]["prediction_updates"][msg.prototype_id] = {
                         "model_weights": msg.model_weights,
                         "accuracy": msg.accuracy,
                         "loss": msg.loss
                     }
+                    self.logger.info(f"客户端 {msg.client_id} 的预测模型 {msg.prototype_id} 更新已记录")
+            else:
+                self.logger.warning(f"客户端 {msg.client_id} 不在当前训练轮次中或当前轮次不存在")
         except Exception as e:
             self.logger.error(f"处理模型更新失败: {e}")
+            import traceback
+            traceback.print_exc()
 
     async def start_training_request(self, message_data: Dict):
         """处理开始训练请求"""
@@ -292,7 +300,18 @@ class FederatedClusteringServer:
                 self.logger.warning("没有符合条件的客户端参与训练")
                 break
             
-            selected_client_ids = [c.client_id for c in qualified_clients[:5]]  # 选择前5个客户端
+            # 确保客户端状态为"connected"，而不是"offline"
+            for client_info in qualified_clients:
+                if client_info.status == "offline":
+                    self.logger.warning(f"客户端 {client_info.client_id} 处于离线状态，跳过本轮训练")
+            
+            # 只选择在线的客户端
+            online_clients = [c for c in qualified_clients if c.status != "offline"]
+            if not online_clients:
+                self.logger.warning("没有在线的客户端参与训练")
+                break
+                
+            selected_client_ids = [c.client_id for c in online_clients[:5]]  # 选择前5个客户端
             
             # 创建训练轮次
             training_round = TrainingRound(
@@ -522,7 +541,7 @@ class FederatedClusteringServer:
             self.logger.warning("没有选中的客户端，跳过等待模型更新")
             return
         
-        self.logger.medium(f"等待 {len(selected_client_ids)} 个客户端上传模型更新...")
+        self.logger.info(f"等待 {len(selected_client_ids)} 个客户端上传模型更新...")
         
         # 检查哪些客户端已经上传了更新
         updated_clients = set()
@@ -538,11 +557,30 @@ class FederatedClusteringServer:
                 
                 if client_id in self.client_manager.current_round.updates_received:
                     updated_clients.add(client_id)
-                    self.logger.medium(f"客户端 {client_id} 已上传模型更新")
+                    self.logger.info(f"客户端 {client_id} 已上传模型更新")
             
             if len(updated_clients) >= len(selected_client_ids):
-                self.logger.medium("所有客户端都已上传模型更新")
+                self.logger.info("所有客户端都已上传模型更新")
                 return  # 所有客户端都已完成更新
+            
+            # 检查哪些客户端已经断开连接
+            disconnected_clients = set()
+            for client_id in selected_client_ids:
+                if client_id not in updated_clients:
+                    client_info = self.client_manager.get_client(client_id)
+                    if client_info and client_info.ws is None:
+                        disconnected_clients.add(client_id)
+                        self.logger.warning(f"客户端 {client_id} 已断开连接，但仍等待其上传模型更新")
+            
+            # 如果有客户端断开连接，记录警告
+            if disconnected_clients:
+                self.logger.warning(f"以下客户端已断开连接: {disconnected_clients}")
+            
+            # 每隔10秒输出一次当前状态
+            if elapsed_time % 10 == 0 and elapsed_time > 0:
+                self.logger.info(f"等待中... 已收到 {len(updated_clients)}/{len(selected_client_ids)} 个客户端的模型更新")
+                if disconnected_clients:
+                    self.logger.info(f"已断开连接的客户端: {disconnected_clients}")
             
             await asyncio.sleep(wait_interval)
             elapsed_time += wait_interval
@@ -571,12 +609,16 @@ class FederatedClusteringServer:
                         client_info.status = "connected"
             return
         
+        self.logger.info(f"开始聚合 {len(self.client_manager.current_round.updates_received)} 个客户端的模型更新")
+        
         # 提取所有客户端的预测模型更新
         prediction_updates_by_proto = defaultdict(list)
         decision_updates = []
         client_sample_counts = []
         
         for client_id, update_data in self.client_manager.current_round.updates_received.items():
+            self.logger.info(f"处理客户端 {client_id} 的更新...")
+            
             # 聚合预测模型更新
             for proto_id, update in update_data["prediction_updates"].items():
                 prediction_updates_by_proto[proto_id].append(update["model_weights"])
@@ -598,28 +640,30 @@ class FederatedClusteringServer:
         # 聚合预测模型
         for proto_id, updates in prediction_updates_by_proto.items():
             if updates:
+                self.logger.info(f"聚合 {len(updates)} 个客户端对原型 {proto_id} 的预测模型更新")
                 # 使用模型聚合器聚合权重
                 aggregated_weights = self.model_aggregator.aggregate_weights(updates, [100] * len(updates))  # 使用相等权重作为示例
                 # 更新对应的全局预测模型
                 self._update_global_prediction_model(proto_id, aggregated_weights)
-                self.logger.medium(f"聚合了 {len(updates)} 个客户端对原型 {proto_id} 的预测模型更新")
+                self.logger.info(f"已更新全局预测模型 {proto_id}")
         
         # 聚合决策模型
         if decision_updates:
+            self.logger.info(f"聚合了 {len(decision_updates)} 个客户端的决策模型更新")
             # 使用模型聚合器聚合决策模型权重
             aggregated_decision_weights = self.model_aggregator.aggregate_weights(decision_updates, [100] * len(decision_updates))  # 使用相等权重作为示例
             # 更新全局决策模型
             self._update_global_decision_model(aggregated_decision_weights)
-            self.logger.medium(f"聚合了 {len(decision_updates)} 个客户端的决策模型更新")
-
-        # 重置参与当前轮次的客户端状态为connected，以便参与下一轮训练
+            self.logger.info("已更新全局决策模型")
+        
+        # 重置参与当前轮次的客户端状态，以便参与下一轮训练
         for client_id in self.client_manager.current_round.selected_clients:
             client_info = self.client_manager.get_client(client_id)
             if client_info:
                 client_info.status = "connected"
-                # 更新最后心跳时间，避免被超时移除
                 client_info.last_heartbeat = datetime.now()
-                self.logger.medium(f"重置客户端 {client_id} 状态为connected，准备参与后续训练")
+        
+        self.logger.info("模型聚合完成")
 
     def _update_global_prediction_model(self, proto_id: int, aggregated_weights: Dict):
         """更新全局预测模型"""
